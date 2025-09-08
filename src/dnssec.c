@@ -775,14 +775,14 @@ int dnssec_validate_by_ds(time_t now, struct dns_header *header, size_t plen, ch
       
       /* key must have zone key flag set */
       if (flags & 0x100)
-	key = blockdata_alloc((char*)p, rdlen - 4);
+	key = blockdata_alloc(g_block_cache, (char*)p, rdlen - 4);
       
       p = psave;
       
       if (!ADD_RDLEN(header, p, plen, rdlen))
 	{
 	  if (key)
-	    blockdata_free(key);
+	    blockdata_free(g_block_cache, key);
 	  return STAT_BOGUS; /* bad packet */
 	}
 
@@ -828,7 +828,7 @@ int dnssec_validate_by_ds(time_t now, struct dns_header *header, size_t plen, ch
 		}
 	    }
 	}
-      blockdata_free(key);
+      blockdata_free(g_block_cache, key);
     }
 
   if (valid)
@@ -871,7 +871,7 @@ int dnssec_validate_by_ds(time_t now, struct dns_header *header, size_t plen, ch
 		  algo = *p++;
 		  keytag = dnskey_keytag(algo, flags, p, rdlen - 4);
 		  
-		  if ((key = blockdata_alloc((char*)p, rdlen - 4)))
+		  if ((key = blockdata_alloc(g_block_cache, (char*)p, rdlen - 4)))
 		    {
 		      a.key.keylen = rdlen - 4;
 		      a.key.keydata = key;
@@ -881,7 +881,7 @@ int dnssec_validate_by_ds(time_t now, struct dns_header *header, size_t plen, ch
 		      
 		      if (!cache_insert(name, &a, class, now, ttl, F_FORWARD | F_DNSKEY | F_DNSSECOK))
 			{
-			  blockdata_free(key);
+			  blockdata_free(g_block_cache, key);
 			  return STAT_BOGUS;
 			}
 		      else
@@ -996,7 +996,7 @@ int dnssec_validate_ds(time_t now, struct dns_header *header, size_t plen, char 
 	      algo = *p++;
 	      digest = *p++;
 	      
-	      if ((key = blockdata_alloc((char*)p, rdlen - 4)))
+	      if ((key = blockdata_alloc(g_block_cache,(char*)p, rdlen - 4)))
 		{
 		  a.ds.digest = digest;
 		  a.ds.keydata = key;
@@ -1006,7 +1006,7 @@ int dnssec_validate_ds(time_t now, struct dns_header *header, size_t plen, char 
 
 		  if (!cache_insert(name, &a, class, now, ttl, F_FORWARD | F_DS | F_DNSSECOK))
 		    {
-		      blockdata_free(key);
+		      blockdata_free(g_block_cache, key);
 		      return STAT_BOGUS;
 		    }
 		  else

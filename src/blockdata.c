@@ -16,10 +16,9 @@
 
 #include "dnsmasq.h"
 
-static struct blockdata *keyblock_free;
-static unsigned int blockdata_count, blockdata_hwm, blockdata_alloced;
 
-static void blockdata_expand(int n)
+
+static void blockdata_expand(struct block_cache *bc, int n)
 {
   struct blockdata *new = whine_malloc(n * sizeof(struct blockdata));
   
@@ -27,101 +26,99 @@ static void blockdata_expand(int n)
     {
       int i;
       
-      new[n-1].next = keyblock_free;
-      keyblock_free = new;
+      new[n-1].next = bc->keyblock_free;
+      bc->keyblock_free = new;
 
       for (i = 0; i < n - 1; i++)
-	new[i].next = &new[i+1];
+	      new[i].next = &new[i+1];
 
-      blockdata_alloced += n;
+      bc->blockdata_alloced += n;
     }
 }
 
 /* Preallocate some blocks, proportional to cachesize, to reduce heap fragmentation. */
-void blockdata_init(void)
+void blockdata_init(struct block_cache **bc, int size)
 {
-  keyblock_free = NULL;
-  blockdata_alloced = 0;
-  blockdata_count = 0;
-  blockdata_hwm = 0;
+  if (!*bc) {
+    *bc = whine_malloc(sizeof(struct block_cache));
+  }
+
+  (*bc)->keyblock_free = NULL;
+  (*bc)->blockdata_alloced = 0;
+  (*bc)->blockdata_count = 0;
+  (*bc)->blockdata_hwm = 0;
 
   /* Note that daemon->cachesize is enforced to have non-zero size if OPT_DNSSEC_VALID is set */  
   if (option_bool(OPT_DNSSEC_VALID))
-    blockdata_expand(daemon->cachesize);
+    blockdata_expand(*bc, size);
 }
 
-void blockdata_report(void)
+void blockdata_report(struct block_cache *bc)
 {
   my_syslog(LOG_INFO, _("pool memory in use %u, max %u, allocated %u"), 
-	    blockdata_count * sizeof(struct blockdata),  
-	    blockdata_hwm * sizeof(struct blockdata),  
-	    blockdata_alloced * sizeof(struct blockdata));
-} 
+	    bc->blockdata_count * sizeof(struct blockdata),  
+	    bc->blockdata_hwm * sizeof(struct blockdata),  
+	    bc->blockdata_alloced * sizeof(struct blockdata));
+}
 
-static struct blockdata *blockdata_alloc_real(int fd, char *data, size_t len)
+static struct blockdata *blockdata_alloc_real(struct block_cache *bc, int fd,
+                                              char *data, size_t len)
 {
-  struct blockdata *block, *ret = NULL;
-  struct blockdata **prev = &ret;
-  size_t blen;
+    struct blockdata *block, *ret = NULL;
+    struct blockdata **prev = &ret;
+    size_t blen;
 
-  while (len > 0)
-    {
-      if (!keyblock_free)
-	blockdata_expand(50);
-      
-      if (keyblock_free)
-	{
-	  block = keyblock_free;
-	  keyblock_free = block->next;
-	  blockdata_count++; 
-	}
-      else
-	{
-	  /* failed to alloc, free partial chain */
-	  blockdata_free(ret);
-	  return NULL;
-	}
-       
-      if (blockdata_hwm < blockdata_count)
-	blockdata_hwm = blockdata_count; 
-      
-      blen = len > KEYBLOCK_LEN ? KEYBLOCK_LEN : len;
-      if (data)
-	{
-	  memcpy(block->key, data, blen);
-	  data += blen;
-	}
-      else if (!read_write(fd, block->key, blen, 1))
-	{
-	  /* failed read free partial chain */
-	  blockdata_free(ret);
-	  return NULL;
-	}
-      len -= blen;
-      *prev = block;
-      prev = &block->next;
-      block->next = NULL;
+    while (len > 0) {
+        if (!bc->keyblock_free)
+            blockdata_expand(bc, 50);
+
+        if (bc->keyblock_free) {
+            block = bc->keyblock_free;
+            bc->keyblock_free = block->next;
+            bc->blockdata_count++;
+        } else {
+            /* failed to alloc, free partial chain */
+            blockdata_free(bc, ret);
+            return NULL;
+        }
+
+        if (bc->blockdata_hwm < bc->blockdata_count)
+            bc->blockdata_hwm = bc->blockdata_count;
+
+        blen = len > KEYBLOCK_LEN ? KEYBLOCK_LEN : len;
+        if (data) {
+            memcpy(block->key, data, blen);
+            data += blen;
+        } else if (!read_write(fd, block->key, blen, 1)) {
+            /* failed read free partial chain */
+            blockdata_free(bc, ret);
+            return NULL;
+        }
+        len -= blen;
+        *prev = block;
+        prev = &block->next;
+        block->next = NULL;
     }
-  
-  return ret;
+
+    return ret;
 }
 
-struct blockdata *blockdata_alloc(char *data, size_t len)
+struct blockdata *blockdata_alloc(struct block_cache *bc, char *data, size_t len)
 {
-  return blockdata_alloc_real(0, data, len);
+  return blockdata_alloc_real(bc, 0, data, len);
 }
 
-void blockdata_free(struct blockdata *blocks)
+void blockdata_free(struct block_cache *bc, struct blockdata *blocks)
 {
   struct blockdata *tmp;
   
   if (blocks)
     {
       for (tmp = blocks; tmp->next; tmp = tmp->next)
-	blockdata_count--;
-      tmp->next = keyblock_free;
-      keyblock_free = blocks; 
-      blockdata_count--;
+	      bc->blockdata_count--;
+      tmp->next = bc->keyblock_free;
+      bc->keyblock_free = blocks; 
+      bc->blockdata_count--;
     }
 }
 
@@ -170,8 +167,8 @@ void blockdata_write(struct blockdata *block, size_t len, int fd)
     }
 }
 
-struct blockdata *blockdata_read(int fd, size_t len)
+struct blockdata *blockdata_read(struct block_cache *bc, int fd, size_t len)
 {
-  return blockdata_alloc_real(fd, NULL, len);
+  return blockdata_alloc_real(bc, fd, NULL, len);
 }
 

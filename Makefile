@@ -26,9 +26,21 @@ BUILDDIR      = $(SRC)
 DESTDIR       = 
 CFLAGS        = -Wall -W -O2
 LDFLAGS       = 
-COPTS         = 
+COPTS         = -DVERIFY_PLATFORM -DHAVE_IPV6
 RPM_OPT_FLAGS = 
-LIBS          = 
+LIBS          = -lcrypto -lm -ldl
+
+OS := $(shell uname -m)
+ifeq ($(OS),armv7l)
+   LIBHIREDIS=libhiredis.a.armv7l
+   LIBTRE=libtre.a.armv7l
+else ifeq ($(OS),x86_64)
+   LIBHIREDIS=libhiredis.a.x86_64
+   LIBTRE=libtre.a.x86_64
+else
+   LIBHIREDIS=libhiredis.a.aarch64
+   LIBTRE=libtre.a.aarch64
+endif
 
 #################################################################
 
@@ -80,10 +92,15 @@ objs = cache.o rfc1035.o util.o option.o forward.o network.o \
        dhcp-common.o outpacket.o radv.o slaac.o auth.o ipset.o \
        domain.o dnssec.o blockdata.o tables.o loop.o inotify.o \
        poll.o rrfilter.o edns0.o arp.o crypto.o dump.o ubus.o \
-       metrics.o hash_questions.o
+       metrics.o hash_questions.o redis-match.o crypto_us.o MurmurHash2.o l1_cache.o 
 
 hdrs = dnsmasq.h config.h dhcp-protocol.h dhcp6-protocol.h \
-       dns-protocol.h radv-protocol.h ip6addr.h metrics.h
+       dns-protocol.h radv-protocol.h ip6addr.h metrics.h crypto.h
+
+
+ifeq ($(MODE),debug)
+    CFLAGS = -Wall -W -g -O0
+endif
 
 all : $(BUILDDIR)
 	@cd $(BUILDDIR) && $(MAKE) \
@@ -163,8 +180,20 @@ $(objs): $(copts_conf) $(hdrs)
 .c.o:
 	$(CC) $(CFLAGS) $(COPTS) $(i18n) $(build_cflags) $(RPM_OPT_FLAGS) -c $<	
 
+docker:
+	sudo docker build . -t dnsmasq
+
+docker_export:
+	ID=$(shell sudo docker create --platform linux/amd64 dnsmasq); \
+	sudo docker cp $$ID:/usr/bin/dnsmasq dnsmasq; \
+	sudo docker rm -v $$ID
+	sha256sum dnsmasq | awk '{print $1}' > dnsmasq.sha256
+
+pkg:
+	cd src; tar cvfz dnsmasq.tar.gz dnsmasq
+
 dnsmasq : $(objs)
-	$(CC) $(LDFLAGS) -o $@ $(objs) $(build_libs) $(LIBS) 
+	$(CC) $(LDFLAGS) -o $@ $(objs) $(build_libs) $(LIBS) ../lib/$(LIBHIREDIS) ../lib/$(LIBTRE)
 
 dnsmasq.pot : $(objs:.o=.c) $(hdrs)
 	$(XGETTEXT) -d dnsmasq --foreign-user --omit-header --keyword=_ -o $@ -i $(objs:.o=.c)

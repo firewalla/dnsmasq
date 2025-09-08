@@ -20,7 +20,7 @@ fi
 if which git >/dev/null 2>&1 && \
     ([ -d .git ] || grep '^gitdir:' .git >/dev/null 2>&1) && \
     git describe >/dev/null 2>&1; then 
-    git describe | sed 's/^v//'
+    git describe --always | sed 's/^v//'
 elif grep '\$Format:%d\$' $1/VERSION >/dev/null 2>&1; then
     # unsubstituted VERSION, but no git available.
     echo UNKNOWN

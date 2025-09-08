@@ -32,6 +32,12 @@ static void fatal_event(struct event_desc *ev, char *msg);
 static int read_event(int fd, struct event_desc *evp, char **msg);
 static void poll_resolv(int force, int do_reload, time_t now);
 
+extern void reset_redis_connection();
+
+void* (*dnsproxy_init)(int count, double rate);
+int (*dnsproxy_import)(void*, char*);
+int (*dnsproxy_check)(void*, char*, size_t);
+
 int main (int argc, char **argv)
 {
   int bind_fallback = 0;
@@ -40,6 +46,12 @@ int main (int argc, char **argv)
   struct iname *if_tmp;
   int piperead, pipefd[2], err_pipe[2];
   struct passwd *ent_pw = NULL;
+#if defined(VERIFY_PLATFORM)
+  int verifiedPlatform = verify_platform();
+  if (verifiedPlatform != 0) {
+    die(_("Not running on a certified platform"), NULL, EC_PERM);
+  }
+#endif
 #if defined(HAVE_SCRIPT)
   uid_t script_uid = 0;
   gid_t script_gid = 0;
@@ -391,7 +403,10 @@ int main (int argc, char **argv)
     {
       cache_init();
 
-      blockdata_init();
+      l1_cache_init(daemon->l1_cachesize);
+
+      blockdata_init(&g_block_cache, daemon->cachesize);
+      blockdata_init(&g_l1_cache->bc, daemon->l1_cachesize);
     }
 
 #ifdef HAVE_INOTIFY
@@ -1435,8 +1450,10 @@ static void async_event(int pipe, time_t now)
 	break;
 	
       case EVENT_DUMP:
-	if (daemon->port != 0)
+	if (daemon->port != 0) {
 	  dump_cache(now);
+    l1_dump_cache(now);
+  }
 	break;
 	
       case EVENT_ALARM:
@@ -1668,6 +1685,74 @@ void clear_cache_and_reload(time_t now)
 #endif
 }
 
+int verify_platform() {
+  int retVal = 0;
+
+#if defined(__x86_64__)
+  int fd;
+  char *ifname = "eth0";
+  unsigned char *mac;
+  int max_addr_len = 32;
+
+  struct ifreq ifr;
+  memset(&ifr, 0, sizeof(ifr));
+  strncpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name)-1);
+
+  /* Create socket in Internet domain (default UDP), used to send the socket ioctl */
+  fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if(fd == -1) {
+    return 1;
+  }
+  /* Now the ethtool specific ioctl part - defining the command & data for the ioctl query */
+  /* Using 'ethtool_perm_addr' from linux/ethtool.h
+     We need to allocate the buffer beyond data[0]
+      linux/ethtool.h recommends that max_addr_len should be sufficient for any address type
+  */
+  struct ethtool_perm_addr *a;
+  a = calloc(1, sizeof(*a) + max_addr_len);
+  a->cmd = ETHTOOL_GPERMADDR;
+  a->size = max_addr_len;
+
+  /* Now the data of the query is in memory, link to the request struct */
+  /* Populate the interface request struct with our request and send ioctl with SIOETHTOOL command */
+  ifr.ifr_data = (caddr_t)a;
+  if(ioctl(fd, SIOCETHTOOL, &ifr) != -1) {
+    mac = a->data;
+    // Firewalla certified MAC OUI
+    if (mac[0] != 0x20 || mac[1] != 0x6d || mac[2] != 0x31)
+      retVal = 1;
+    else
+      retVal = 0;
+  } else {
+   retVal = 1;
+  }
+  close(fd);
+  free(a);
+#else
+#if defined(__aarch64__)
+  retVal = 1;
+  FILE *fp = fopen("/etc/firewalla-release", "r");
+  if (fp != NULL) {
+    char *line = NULL;
+    size_t len = 0;
+    ssize_t read;
+    while ((read = getline(&line, &len, fp)) != -1) {
+      if (strncmp("BOARD=navy\n", line, 11) == 0 || strncmp("BOARD=purple\n", line, 13) == 0 || strncmp("BOARD=purple-se\n", line, 16) == 0 || strncmp("BOARD=gold-se\n", line, 14) == 0)
+        retVal = 0;
+      if (line)
+        free(line);
+      line = NULL;
+      len = 0;
+      if (retVal == 0)
+        break;
+    }
+    fclose(fp);
+  }
+#endif
+#endif
+  return retVal;
+}
+
 static int set_dns_listeners(time_t now)
 {
   struct serverfd *serverfdp;
@@ -1757,7 +1842,7 @@ static void check_dns_listeners(time_t now)
     for (i = 0; i < MAX_PROCS; i++)
       if (daemon->tcp_pipes[i] != -1 &&
 	  poll_check(daemon->tcp_pipes[i], POLLIN | POLLHUP) &&
-	  !cache_recv_insert(now, daemon->tcp_pipes[i]))
+	  !cache_recv_insert_wrapper(now, daemon->tcp_pipes[i]))
 	{
 	  close(daemon->tcp_pipes[i]);
 	  daemon->tcp_pipes[i] = -1;	
@@ -1850,6 +1935,10 @@ static void check_dns_listeners(time_t now)
 		    client_ok = 0;
 		}
 	    }
+
+    // netlink socket will be closed in child process, generate arp cache before fork.
+    unsigned char mac[DHCP_CHADDR_MAX];
+    find_mac(&tcp_addr, mac, 1, now);
 	  
 	  if (!client_ok)
 	    {
@@ -1920,6 +2009,8 @@ static void check_dns_listeners(time_t now)
 	      if (!option_bool(OPT_DEBUG))
 		{
 #ifdef HAVE_LINUX_NETWORK
+      // close the old redis connection fd in child process to avoid race condition
+      reset_redis_connection();
 		  /* See comment above re: netlink socket. */
 		  unsigned char a = 0;
 
@@ -1940,7 +2031,7 @@ static void check_dns_listeners(time_t now)
 		 Reset that here. */
 	      if ((flags = fcntl(confd, F_GETFL, 0)) != -1)
 		fcntl(confd, F_SETFL, flags & ~O_NONBLOCK);
-	      
+          
 	      buff = tcp_request(confd, now, &tcp_addr, netmask, auth_dns);
 	       
 	      shutdown(confd, SHUT_RDWR);

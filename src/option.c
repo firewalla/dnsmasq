@@ -18,6 +18,8 @@
 #define SYSLOG_NAMES
 #include "dnsmasq.h"
 #include <setjmp.h>
+#include <dlfcn.h>
+#include "tre/tre.h"
 
 static volatile int mem_recover = 0;
 static jmp_buf mem_jmp;
@@ -168,7 +170,43 @@ struct myoption {
 #define LOPT_SINGLE_PORT   359
 #define LOPT_SCRIPT_TIME   360
 #define LOPT_PXE_VENDOR    361
- 
+#define LOPT_HASH_ADDRESS  362
+#define LOPT_MAC_ADDR_TAG  363
+#define LOPT_MAC_ADDR_GRP  364
+#define LOPT_GROUP_TAG     365
+#define LOPT_SRC_ADDR_GRP  366
+#define LOPT_REDIS_MATCH   367
+#define LOPT_REDIS_HASH_MATCH 368
+#define LOPT_REDIS_SRC_ADDR_GRP 369
+#define LOPT_SERVER_BF_HIGH 370
+#define LOPT_SERVER_BF     371
+#define LOPT_SERVER_HIGH   372
+#define LOPT_ADDRESS_HIGH  373
+#define LOPT_REDIS_MATCH_HIGH   374
+#define LOPT_REDIS_HASH_MATCH_HIGH 375
+#define LOPT_HASH_ADDRESS_HIGH  376
+#define LOPT_REDIS_IPSET  377
+#define LOPT_GROUP_GROUP  378
+#define LOPT_MARK  379
+#define LOPT_SERVER_ULTRA_HIGH   380
+#define LOPT_ADDRESS_ULTRA_HIGH  381
+#define LOPT_REDIS_MATCH_ULTRA_HIGH   382
+#define LOPT_REDIS_HASH_MATCH_ULTRA_HIGH 383
+#define LOPT_HASH_ADDRESS_ULTRA_HIGH  384
+#define LOPT_SERVER_BF_ULTRA_HIGH  385
+#define LOPT_RE_MATCH 386
+#define LOPT_RE_MATCH_HIGH 387
+#define LOPT_RE_MATCH_ULTRA_HIGH 388
+#define LOPT_TAG_TAG 389
+#define LOPT_REDIS_ZSET_MATCH 390
+#define LOPT_REDIS_ZSET_MATCH_HIGH 391
+#define LOPT_SERVER_BF_EXACT 392
+#define LOPT_SERVER_BF_EXACT_HIGH 393
+#define LOPT_SERVER_BF_EXACT_ULTRA_HIGH 394
+#define LOPT_L1_MINCTTL 395
+#define LOPT_L1_MAXCTTL 396
+#define LOPT_L1_CACHE_SIZE 397
+
 #ifdef HAVE_GETOPT_LONG
 static const struct option opts[] =  
 #else
@@ -211,6 +249,38 @@ static const struct myoption opts[] =
     { "rev-server", 1, 0, LOPT_REV_SERV },
     { "local", 1, 0, LOPT_LOCAL },
     { "address", 1, 0, 'A' },
+    { "hash-address", 1, 0, LOPT_HASH_ADDRESS},
+	{ "hash-address-high", 1, 0, LOPT_HASH_ADDRESS_HIGH},
+	{ "hash-address-uhigh", 1, 0, LOPT_HASH_ADDRESS_ULTRA_HIGH},
+    { "mac-address-tag", 1, 0, LOPT_MAC_ADDR_TAG},
+    { "mac-address-group", 1, 0, LOPT_MAC_ADDR_GRP},
+    { "src-address-group", 1, 0, LOPT_SRC_ADDR_GRP},
+    { "redis-src-address-group", 1, 0, LOPT_REDIS_SRC_ADDR_GRP},
+    { "redis-match", 1, 0, LOPT_REDIS_MATCH},
+    { "redis-zset-match", 1, 0, LOPT_REDIS_ZSET_MATCH},
+    { "redis-zset-match-high", 1, 0, LOPT_REDIS_ZSET_MATCH_HIGH},
+    { "redis-hash-match", 1, 0, LOPT_REDIS_HASH_MATCH},
+	{ "redis-match-high", 1, 0, LOPT_REDIS_MATCH_HIGH},
+    { "redis-hash-match-high", 1, 0, LOPT_REDIS_HASH_MATCH_HIGH},
+	{ "redis-match-uhigh", 1, 0, LOPT_REDIS_MATCH_ULTRA_HIGH},
+	{ "redis-hash-match-uhigh", 1, 0, LOPT_REDIS_HASH_MATCH_ULTRA_HIGH},
+	{ "re-match", 1, 0, LOPT_RE_MATCH},
+	{ "re-match-high", 1, 0, LOPT_RE_MATCH_HIGH},
+	{ "re-match-uhigh", 1, 0, LOPT_RE_MATCH_ULTRA_HIGH},
+    { "server-bf-high", 1, 0, LOPT_SERVER_BF_HIGH},
+    { "server-bf", 1, 0, LOPT_SERVER_BF},
+	{ "server-bf-uhigh", 1, 0, LOPT_SERVER_BF_ULTRA_HIGH},
+    { "server-bf-exact", 1, 0, LOPT_SERVER_BF_EXACT},
+    { "server-bf-exact-high", 1, 0, LOPT_SERVER_BF_EXACT_HIGH},
+    { "server-bf-exact-uhigh", 1, 0, LOPT_SERVER_BF_EXACT_ULTRA_HIGH},
+    { "server-high", 1, 0, LOPT_SERVER_HIGH},
+    { "address-high", 1, 0, LOPT_ADDRESS_HIGH},
+	{ "server-uhigh", 1, 0, LOPT_SERVER_ULTRA_HIGH},
+	{ "address-uhigh", 1, 0, LOPT_ADDRESS_ULTRA_HIGH},
+    { "group-tag", 1, 0, LOPT_GROUP_TAG},
+    { "group-group", 1, 0, LOPT_GROUP_GROUP},
+    { "tag-tag", 1, 0, LOPT_TAG_TAG},
+	{ "mark", 1, 0, LOPT_MARK},
     { "conf-file", 2, 0, 'C' },
     { "no-resolv", 0, 0, 'R' },
     { "expand-hosts", 0, 0, 'E' },
@@ -289,6 +359,9 @@ static const struct myoption opts[] =
     { "max-ttl", 1, 0, LOPT_MAXTTL },
     { "min-cache-ttl", 1, 0, LOPT_MINCTTL },
     { "max-cache-ttl", 1, 0, LOPT_MAXCTTL },
+    { "l1-cache-size", 1, 0, LOPT_L1_CACHE_SIZE},
+    { "min-l1-cache-ttl", 1, 0, LOPT_L1_MINCTTL },
+    { "max-l1-cache-ttl", 1, 0, LOPT_L1_MAXCTTL },
     { "dhcp-alternate-port", 2, 0, LOPT_ALTPORT },
     { "dhcp-scriptuser", 1, 0, LOPT_SCRIPTUSR },
     { "min-port", 1, 0, LOPT_MINPORT },
@@ -321,6 +394,7 @@ static const struct myoption opts[] =
     { "auth-sec-servers", 1, 0, LOPT_AUTHSFS },
     { "auth-peer", 1, 0, LOPT_AUTHPEER }, 
     { "ipset", 1, 0, LOPT_IPSET },
+	{ "redis-ipset", 1, 0, LOPT_REDIS_IPSET },
     { "synth-domain", 1, 0, LOPT_SYNTH },
     { "dnssec", 0, 0, LOPT_SEC_VALID },
     { "trust-anchor", 1, 0, LOPT_TRUST_ANCHOR },
@@ -416,6 +490,9 @@ static struct {
   { LOPT_MAXTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live in seconds for maximum TTL to send to clients."), NULL },
   { LOPT_MAXCTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live ceiling for cache."), NULL },
   { LOPT_MINCTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live floor for cache."), NULL },
+  { LOPT_L1_CACHE_SIZE, ARG_ONE, "<integer>", gettext_noop("Specify size of l1 cache (defaults to 10% of normal cachesize)."), NULL },
+  { LOPT_L1_MAXCTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live ceiling for l1 cache(defaults to 30)."), NULL },
+  { LOPT_L1_MINCTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live floor for l1 cache(defaults to 1)."), NULL },
   { 'u', ARG_ONE, "<username>", gettext_noop("Change to this user after startup. (defaults to %s)."), CHUSER }, 
   { 'U', ARG_DUP, "set:<tag>,<class>", gettext_noop("Map DHCP vendor class to tag."), NULL },
   { 'v', 0, NULL, gettext_noop("Display dnsmasq version and copyright information."), NULL },
@@ -536,6 +613,43 @@ static struct {
    --dhcp-option=3," string"
    has six.
 */
+
+
+#define MAX_PATH_LEN 1024
+#define MAX_FILTER_COUNT 100
+
+struct dnsproxy_info {
+  char path[MAX_PATH_LEN + 1];
+  void *bf;
+};
+
+static struct dnsproxy_info* dnsproxy_registry[MAX_FILTER_COUNT];
+static int dnsproxy_entry_size;
+
+// Not thread safe
+static void *find_dnsproxy(char *path) {
+  //printf("Try to find %s in registry\n", path);
+  for (int i = 0; i < dnsproxy_entry_size; i++) {
+    if (dnsproxy_registry[i] != NULL && strncmp(dnsproxy_registry[i]->path, path, MAX_PATH_LEN) == 0) {
+      return dnsproxy_registry[i]->bf;
+    }
+  }
+  return NULL;
+}
+
+// Not thread safe
+static void add_dnsproxy_entry(char *path, void *bf) {
+  //printf("Add filter %s to registry\n", path);
+  if (dnsproxy_entry_size == MAX_FILTER_COUNT) {
+    return;
+  }
+  struct dnsproxy_info *entry = malloc(sizeof(struct dnsproxy_info));
+  strncpy(entry->path, path, MAX_PATH_LEN);
+  entry->path[MAX_PATH_LEN] = '\0';
+  entry->bf = bf;
+  dnsproxy_registry[dnsproxy_entry_size] = entry;
+  dnsproxy_entry_size++;
+}
 
 static const char meta[] = "\000123456 \b\t\n78\r90abcdefABCDE\033F:,.";
 
@@ -708,6 +822,19 @@ static void add_txt(char *name, char *txt, int stat)
 }
 #endif
 
+static char* replace_char(char* str, char find, char replace){
+  if(find == replace) {
+    return str;
+  }
+
+  char *current_pos = strchr(str,find);
+  while (current_pos){
+    *current_pos = replace;
+    current_pos = strchr(current_pos,find);
+  }
+  return str;
+}
+
 static void do_usage(void)
 {
   char buff[100];
@@ -779,6 +906,45 @@ static char *parse_mysockaddr(char *arg, union mysockaddr *addr)
     return _("bad address");
    
   return NULL;
+}
+
+static struct label_t* parse_labels(char *arg) {
+  struct label_t *result = NULL;
+  char *tag = strchr(arg, '$');
+  if (!tag)
+    return NULL;
+  while (tag) {
+    char *next_tag = strchr(tag + 1, '$');
+    struct label_t *t = opt_malloc(sizeof(struct label_t));
+    memset(t, 0, sizeof(struct label_t));
+    if (*(tag + 1) == '*') {
+      tag++;
+      t->match_only = 1;
+    } else {
+      t->match_only = 0;
+    }
+    if (*(tag + 1) == '!') {
+      tag++;
+      t->negation = 1;
+    } else {
+      t->negation = 0;
+    }
+    if (next_tag) {
+      int name_len = next_tag - tag - 1;
+      t->name = opt_malloc(name_len + 1);
+      strncpy(t->name, tag + 1, name_len);
+      t->name[name_len] = '\0';
+    } else {
+      int name_len = strlen(tag + 1);
+      t->name = opt_malloc(name_len + 1);
+      strncpy(t->name, tag + 1, name_len);
+      t->name[name_len] = '\0';
+    }
+    t->next = result;
+    result = t;
+    tag = next_tag;
+  }
+  return result;
 }
 
 char *parse_server(char *arg, union mysockaddr *addr, union mysockaddr *source_addr, char *interface, int *flags)
@@ -1641,6 +1807,52 @@ static void server_list_free(struct server *list)
       list = list->next;
       free(tmp);
     }
+}
+
+static int parse_one_bf_entry(char *arg, struct server *newlist, size_t *offset)
+{
+	char *orig_arg = arg;
+	arg = arg + *offset;
+	char *begin = strchr(arg, '<') + 1;
+	char *end = strchr(arg, ',');
+	*end = '\0';
+	char *path = begin;
+	begin = end + 1;
+	end = strchr(begin, ',');
+	*end = '\0';
+	int entries = atoi(begin);
+	begin = end + 1;
+	end = strchr(begin, '>');
+	*end = '\0';
+	double error = atof(begin);
+	arg = end + 1;
+	*offset = arg - orig_arg;
+
+	bloom_filter_t *bfp = opt_malloc(sizeof(bloom_filter_t));
+
+	void *registered = find_dnsproxy(path);
+	if (registered != NULL) {
+	  bfp->bf = registered;
+	} else {
+	  bfp->bf  = dnsproxy_init(entries, error);
+	  // bf initialization failed
+	  if (bfp->bf == NULL)
+	    return -1;
+	  dnsproxy_import(bfp->bf, path);
+	  add_dnsproxy_entry(path, bfp->bf);
+	}
+	      
+	bfp->path = opt_malloc(strlen(path) + 1);
+
+	strcpy(bfp->path, path);
+	if (newlist->bf == NULL)
+	  newlist->bf = bfp;
+	else
+	  {
+	    bfp->next = newlist->bf;
+	    newlist->bf = bfp;
+	  }
+	return 0;
 }
 
 static int one_opt(int option, char *arg, char *errstr, char *gen_err, int command_line, int servers_only)
@@ -2543,58 +2755,442 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	arg = comma;
       } while (arg);
       break;
-      
+
+    case LOPT_TAG_TAG: {    /* --tag-tag */
+      if (*arg != '$') {
+        ret_err(gen_err);
+      }
+      char *sep = strchr(arg + 1, '$');
+      if (!sep) {
+        ret_err(gen_err);
+      }
+      struct group_label *tag_tag = opt_malloc(sizeof(struct group_label));
+      memset(tag_tag, 0, sizeof(struct group_label));
+      tag_tag->name = opt_malloc(sep - arg);
+      strncpy(tag_tag->name, arg + 1, sep - arg - 1);
+      tag_tag->name[sep - arg - 1] = '\0';
+      tag_tag->labels = parse_labels(sep);
+      tag_tag->next = daemon->tag_tags;
+      daemon->tag_tags = tag_tag;
+      break;
+    }
+
+    case LOPT_GROUP_GROUP: {    /* --group-group */
+      if (*arg != '@') {
+        ret_err(gen_err);
+      }
+      char *parent_group = strchr(arg + 1, '@');
+      if (!parent_group) {
+        ret_err(gen_err);
+      }
+      struct group_label *gg = opt_malloc(sizeof(struct group_label));
+      memset(gg, 0, sizeof(struct group_label));
+      gg->name = opt_malloc(parent_group - arg);
+      strncpy(gg->name, arg + 1, parent_group - arg - 1);
+      gg->name[parent_group - arg - 1] = '\0';
+      while (parent_group) {
+        char *next_group = strchr(parent_group + 1, '@');
+        struct label_t *g = opt_malloc(sizeof(struct label_t));
+        memset(g, 0, sizeof(struct label_t));
+        if (next_group) {
+          int name_len = next_group - parent_group - 1;
+          g->name = opt_malloc(name_len + 1);
+          strncpy(g->name, parent_group + 1, name_len);
+          g->name[name_len] = '\0';
+        } else {
+          int name_len = strlen(parent_group + 1);
+          g->name = opt_malloc(name_len + 1);
+          strncpy(g->name, parent_group + 1, name_len);
+          g->name[name_len] = '\0';
+        }
+        g->next = gg->labels;
+        gg->labels = g;
+        parent_group = next_group;
+      }
+      gg->next = daemon->group_groups;
+      daemon->group_groups = gg;
+      break;
+    }
+	  case LOPT_MARK: {        /* --mark */
+      struct mark_label *m = opt_malloc(sizeof(struct mark_label));
+      memset(m, 0, sizeof(struct mark_label));
+      char *tag = strchr(arg, '$');
+      if (!tag) {
+        unsigned int mark = strtoul(arg, NULL, 10);
+        m->mark = mark;
+      } else {
+        m->labels = parse_labels(tag);
+        *tag = '\0';
+        unsigned int mark = strtoul(arg, NULL, 10);
+        m->mark = mark;
+      }
+      m->next = daemon->mark_labels;
+      daemon->mark_labels = m;
+      break;
+	  }
+    case LOPT_GROUP_TAG: {      /* --group-tag */
+      struct group_label *g = opt_malloc(sizeof(struct group_label));
+      memset(g, 0, sizeof(struct group_label));
+      if (*arg == '/') { // optional domain matcher
+        arg++;
+        char *end = strchr(arg, '/');
+        if (!end)
+          ret_err(gen_err);
+        *end = '\0';
+        if (*arg == '@') {
+          g->use_redis = 1;
+          arg++;
+        }
+        g->domain = opt_malloc(end - arg + 1);
+        strcpy(g->domain, arg);
+        arg = end + 1;
+      }
+      if (*arg != '@') {
+        ret_err(gen_err);
+      }
+      char *tag = strchr(arg, '$'); // use '$' to separte tags
+      if (!tag) {
+        ret_err(gen_err);
+      }
+      g->name = opt_malloc(tag - arg);
+      strncpy(g->name, arg + 1, tag - arg - 1);
+      g->name[tag - arg - 1] = '\0';
+      char *policy_id_ptr = NULL;
+      policy_id_ptr = strchr(arg, '&');
+      if (policy_id_ptr) {
+      *policy_id_ptr = '\0';
+        g->policy_id = atoi(policy_id_ptr + 1);
+      } else {
+        g->policy_id = 0;
+      }
+      g->labels = parse_labels(arg);
+      g->next = daemon->group_labels;
+      daemon->group_labels = g;
+      break;
+    }
+    case LOPT_MAC_ADDR_GRP:   /* --mac-address-group */
+      if (*arg != '%') {
+        ret_err(gen_err);
+      }
+      char *group = strchr(arg, '@'); // use '@' to separate group names
+      if (group && group - arg != 18) {
+        // not a valid mac address
+        ret_err(gen_err);
+      }
+      struct mac_address_label *mac_addr_group = opt_malloc(sizeof(struct mac_address_label));
+      memset(mac_addr_group, 0, sizeof(struct mac_address_label));
+      strncpy(mac_addr_group->macAddress, arg + 1, 17);
+      mac_addr_group->macAddress[17] = '\0';
+      while (group) {
+        char *next_group = strchr(group + 1, '@');
+        struct label_t *g = opt_malloc(sizeof(struct label_t));
+        memset(g, 0, sizeof(struct label_t));
+        if (next_group) {
+          int name_len = next_group - group - 1;
+          g->name = opt_malloc(name_len + 1);
+          strncpy(g->name, group + 1, name_len);
+          g->name[name_len] = '\0';
+        } else {
+          int name_len = strlen(group + 1);
+          g->name = opt_malloc(name_len + 1);
+          strncpy(g->name, group + 1, name_len);
+          g->name[name_len] = '\0';
+        }
+        // add group to head of mac_addr_tag->labels
+        g->next = mac_addr_group->labels;
+        mac_addr_group->labels = g;
+        group = next_group;
+      }
+      mac_addr_group->next = daemon->mac_addr_groups;
+      daemon->mac_addr_groups = mac_addr_group;
+      break;
+    case LOPT_SRC_ADDR_GRP:
+    case LOPT_REDIS_SRC_ADDR_GRP: {
+      if (*arg != '%') {
+        ret_err(gen_err);
+      }
+      char *group = strchr(arg, '@'); // use '@' to separate group names
+      struct ip_address_label *src_addr_group = opt_malloc(sizeof(struct ip_address_label));
+      memset(src_addr_group, 0, sizeof(struct ip_address_label));
+      if (option == LOPT_REDIS_SRC_ADDR_GRP) {
+        src_addr_group->use_redis = 1;
+        src_addr_group->ip_str = opt_malloc(group - arg);
+        strncpy(src_addr_group->ip_str, arg + 1, group - arg - 1);
+        src_addr_group->ip_str[group - arg - 1] = '\0';
+      } else {
+        char ip[INET_ADDRSTRLEN + 3];
+        char ip_address[INET_ADDRSTRLEN];
+        strncpy(ip, arg + 1, group - arg - 1);
+        ip[group - arg - 1] = '\0';
+        if (strchr(ip, '/') != NULL) {
+          char *token = strtok(ip, "/");
+          strncpy(ip_address, token, INET_ADDRSTRLEN); // strncpy will pad the remainder bytes with 0 if token length is less than INET_ADDRSTRLEN
+          token = strtok(NULL, "/");
+          inet_pton(AF_INET, &ip_address, &src_addr_group->ip_address);
+          src_addr_group->mask = atoi(token);
+        } else {
+          inet_pton(AF_INET, &ip, &src_addr_group->ip_address);
+          src_addr_group->mask = 32;
+        }
+      }
+      while (group) {
+        char *next_group = strchr(group + 1, '@');
+        struct label_t *g = opt_malloc(sizeof(struct label_t));
+        memset(g, 0, sizeof(struct label_t));
+	if (next_group) {
+          int name_len = next_group - group - 1;
+          g->name = opt_malloc(name_len + 1);
+          strncpy(g->name, group + 1, name_len);
+          g->name[name_len] = '\0';
+        } else {
+          int name_len = strlen(group + 1);
+          g->name = opt_malloc(name_len + 1);
+          strncpy(g->name, group + 1, name_len);
+          g->name[name_len] = '\0';
+        }
+        // add group to head of mac_addr_tag->labels
+        g->next = src_addr_group->labels;
+        src_addr_group->labels = g;
+        group = next_group;
+      }
+      src_addr_group->next = daemon->src_addr_groups;
+      daemon->src_addr_groups = src_addr_group;
+      break;
+    }
+    case LOPT_MAC_ADDR_TAG: {  /* --mac-address-tag */
+      struct mac_address_label *mac_addr_label = opt_malloc(sizeof(struct mac_address_label));
+      memset(mac_addr_label, 0, sizeof(struct mac_address_label));
+      if (*arg == '/') { // optional domain matcher
+        arg++;
+        char *end = strchr(arg, '/');
+        if (!end)
+          ret_err(gen_err);
+        *end = '\0';
+        if (*arg == '@') {
+          mac_addr_label->use_redis = 1;
+          arg++;
+        }
+        mac_addr_label->domain = opt_malloc(end - arg + 1);
+        strcpy(mac_addr_label->domain, arg);
+        arg = end + 1;
+      }
+      if (*arg != '%') {
+        ret_err(gen_err);
+      }
+      char *tag = strchr(arg, '$'); // use '$' to separate tag names
+      if (tag && tag - arg != 18) {
+        // not a valid mac address
+        ret_err(gen_err);
+      }
+      strncpy(mac_addr_label->macAddress, arg + 1, 17);
+      mac_addr_label->macAddress[17] = '\0';
+      char *policy_id_ptr = NULL;
+      policy_id_ptr = strchr(arg, '&');
+      if (policy_id_ptr) {
+        *policy_id_ptr = '\0';
+        mac_addr_label->policy_id = atoi(policy_id_ptr + 1);
+      } else {
+        mac_addr_label->policy_id = 0;
+      }
+      mac_addr_label->labels = parse_labels(arg);
+      mac_addr_label->next = daemon->mac_addr_labels;
+      daemon->mac_addr_labels = mac_addr_label;
+      break;
+    }
     case 'S':            /*  --server */
     case LOPT_LOCAL:     /*  --local */
     case 'A':            /*  --address */
     case LOPT_NO_REBIND: /*  --rebind-domain-ok */
+    case LOPT_HASH_ADDRESS: /* --hash-address */
+	case LOPT_HASH_ADDRESS_HIGH: /* --hash-address-high */
+    case LOPT_REDIS_MATCH: /* --redis-match */
+    case LOPT_REDIS_ZSET_MATCH: /* --redis-zset-match */
+    case LOPT_REDIS_ZSET_MATCH_HIGH: /* --redis-zset-match-high */
+    case LOPT_REDIS_HASH_MATCH: /* --redis-hash-match */
+	case LOPT_REDIS_MATCH_HIGH: /* --redis-match-high */
+    case LOPT_REDIS_HASH_MATCH_HIGH: /* --redis-hash-match-high */
+    case LOPT_SERVER_BF: /* --server-bf */
+    case LOPT_SERVER_BF_HIGH: /* --server-bf-high */
+    case LOPT_SERVER_HIGH: /* --server-high */
+    case LOPT_ADDRESS_HIGH: /* --address-high */
+	case LOPT_HASH_ADDRESS_ULTRA_HIGH: /* --hash-address-uhigh */
+	case LOPT_SERVER_ULTRA_HIGH: /* --server-uhigh */
+	case LOPT_ADDRESS_ULTRA_HIGH: /* --address-uhigh */
+	case LOPT_SERVER_BF_ULTRA_HIGH: /* --server-bf-uhigh */
+  case LOPT_SERVER_BF_EXACT: /* --server-bf-exact */
+  case LOPT_SERVER_BF_EXACT_HIGH: /* --server-bf-exact-high */
+  case LOPT_SERVER_BF_EXACT_ULTRA_HIGH: /* --server-bf-exact-uhigh */
+	case LOPT_REDIS_HASH_MATCH_ULTRA_HIGH: /* --redis-hash-match-uhigh */
+	case LOPT_REDIS_MATCH_ULTRA_HIGH: /* redis-match-uhigh */
+	case LOPT_RE_MATCH: /* re-match */
+	case LOPT_RE_MATCH_HIGH: /* re-match-high */
+	case LOPT_RE_MATCH_ULTRA_HIGH: /* re-match-uhigh */
       {
-	struct server *serv, *newlist = NULL;
-	
-	unhide_metas(arg);
-	
-	if (arg && (*arg == '/' || option == LOPT_NO_REBIND))
-	  {
-	    int rebind = !(*arg == '/');
-	    char *end = NULL;
-	    if (!rebind)
-	      arg++;
-	    while (rebind || (end = split_chr(arg, '/')))
-	      {
-		char *domain = NULL;
-		/* elide leading dots - they are implied in the search algorithm */
-		while (*arg == '.') arg++;
-		/* # matches everything and becomes a zero length domain string */
-		if (strcmp(arg, "#") == 0)
-		  domain = "";
-		else if (strlen (arg) != 0 && !(domain = canonicalise_opt(arg)))
+        struct server *serv, *newlist = NULL;
+
+        unhide_metas(arg);
+
+        if (option == LOPT_SERVER_BF || option == LOPT_SERVER_BF_HIGH || option == LOPT_SERVER_BF_ULTRA_HIGH || option == LOPT_SERVER_BF_EXACT || option == LOPT_SERVER_BF_EXACT_HIGH || option == LOPT_SERVER_BF_EXACT_ULTRA_HIGH) {
+          newlist = opt_malloc(sizeof(struct server));
+          memset(newlist, 0, sizeof(struct server));
+          newlist->flags = SERV_HAS_DOMAIN | SERV_BF_MATCH;
+          if (!daemon->dpso) {
+            char* dpso_path = getenv("DP_SO_PATH");
+            if (dpso_path == NULL)
+              break;
+            daemon->dpso = dlopen(dpso_path, RTLD_NOW);
+            if (daemon->dpso == NULL) {
+              break;
+            }
+            dnsproxy_init = dlsym(daemon->dpso, "dnsproxy_init");
+            dnsproxy_import = dlsym(daemon->dpso, "dnsproxy_import");
+            dnsproxy_check = dlsym(daemon->dpso, "dnsproxy_check");
+          }
+          if (option == LOPT_SERVER_BF_EXACT || option == LOPT_SERVER_BF_EXACT_HIGH || option == LOPT_SERVER_BF_EXACT_ULTRA_HIGH)
+            newlist->exact_match = true;
+          else
+            newlist->exact_match = false;
+          // <bloom_filter_path,entries,error><allow_set><block_set><passthrough_set>
+	  // might be [<bloom_filter_path1>,<entries>,<error>, <bloom_filter_path2>,<entries>,<error>,...]
+          // parse bf_file_path, entries and error
+	  char *begin = arg;
+	  char *end;
+	  size_t offset = 0;
+	  int ret = 0;
+	  if (*begin == '[') { // format for multiple bloom filters
+		end = strchr(begin, ']');
+		if (!end)
 		  ret_err(gen_err);
-		serv = opt_malloc(sizeof(struct server));
-		memset(serv, 0, sizeof(struct server));
-		serv->next = newlist;
-		newlist = serv;
-		serv->domain = domain;
-		serv->flags = domain ? SERV_HAS_DOMAIN : SERV_FOR_NODOTS;
-		arg = end;
-		if (rebind)
+		size_t len = end - begin - 1;
+		while (offset < len) {
+			ret = parse_one_bf_entry(arg, newlist, &offset);
+			if (ret)
+			  break;
+			offset++; // skip ','
+		}
+	  } else {
+		ret = parse_one_bf_entry(arg, newlist, &offset);
+		if (ret)
 		  break;
-	      }
-	    if (!newlist)
-	      ret_err(gen_err);
 	  }
-	else
-	  {
-	    newlist = opt_malloc(sizeof(struct server));
-	    memset(newlist, 0, sizeof(struct server));
+	  newlist->domain = "bloom_filter";
+	  arg += offset;
+          // parse allow_set
+          begin = strchr(arg, '<') + 1;
+          end = strchr(begin, '>');
+          *end = '\0';
+          if (end > begin) {
+            char* set = opt_malloc(end - begin + 1);
+            memset(set, 0, end - begin + 1);
+            strcpy(set, begin);
+            newlist->allow_set = set;
+          } else
+            newlist->allow_set = NULL;
+          arg = end + 1;
+          // parse block_set
+          begin = strchr(arg, '<') + 1;
+          end = strchr(begin, '>');
+          *end = '\0';
+          if (end > begin) {
+            char* set = opt_malloc(end - begin + 1);
+            memset(set, 0, end - begin + 1);
+            strcpy(set, begin);
+            newlist->block_set = set;
+          } else
+            newlist->block_set = NULL;
+          arg = end + 1;
+          // parse fall_through_set
+          begin = strchr(arg, '<') + 1;
+          end = strchr(begin, '>');
+          *end = '\0';
+          if (end > begin) {
+            char* set = opt_malloc(end - begin + 1);
+            memset(set, 0, end - begin + 1);
+            strcpy(set, begin);
+            newlist->fallthrough_set = set;
+          } else
+            newlist->fallthrough_set = NULL;
+          arg = end + 1;
+        } else {
+          if (arg && (*arg == '/' || option == LOPT_NO_REBIND))
+          {
+            int rebind = !(*arg == '/');
+            char *end = NULL;
+            if (!rebind)
+              arg++;
+            while (rebind || (end = split_chr(arg, '/')))
+            {
+              char *domain = NULL;
+              /* elide leading dots - they are implied in the search algorithm */
+              while (*arg == '.')
+                arg++;
+              /* # matches everything and becomes a zero length domain string */
+              if (strcmp(arg, "#") == 0)
+                domain = "";
+              else if (strlen(arg) != 0 && !(domain = canonicalise_opt(arg)))
+                ret_err(gen_err);
+              serv = opt_malloc(sizeof(struct server));
+              memset(serv, 0, sizeof(struct server));
+              serv->next = newlist;
+              newlist = serv;
+
+              if (option == LOPT_HASH_ADDRESS || option == LOPT_HASH_ADDRESS_HIGH || option == LOPT_HASH_ADDRESS_ULTRA_HIGH)
+              {
+                // replace . with / if the domain is a hash. "." is used in config file is due to "/" is used as delimit
+                replace_char(domain, '.', '/');
+              }
+              serv->domain = domain;
+
+              if (option == LOPT_RE_MATCH || option == LOPT_RE_MATCH_HIGH || option == LOPT_RE_MATCH_ULTRA_HIGH) {
+                int rc = tre_regcomp(&serv->regex, domain, REG_EXTENDED | REG_NOSUB);
+                if (rc != 0) {
+                  ret_err(gen_err);
+                }
+              }
+
+              serv->flags = domain ? SERV_HAS_DOMAIN : SERV_FOR_NODOTS;
+              if (option == LOPT_REDIS_MATCH || option == LOPT_REDIS_HASH_MATCH || option == LOPT_REDIS_MATCH_HIGH || option == LOPT_REDIS_HASH_MATCH_HIGH || option == LOPT_REDIS_MATCH_ULTRA_HIGH || option == LOPT_REDIS_HASH_MATCH_ULTRA_HIGH)
+              {
+                serv->flags |= SERV_REDIS_MATCH;
+              }
+              if (option == LOPT_REDIS_ZSET_MATCH || option == LOPT_REDIS_ZSET_MATCH_HIGH) {
+                serv->flags |= SERV_REDIS_ZSET;
+              }
+              if (option == LOPT_RE_MATCH || option == LOPT_RE_MATCH_HIGH || option == LOPT_RE_MATCH_ULTRA_HIGH) {
+                serv->flags |= SERV_RE_MATCH;
+              }
+
+              arg = end;
+              if (rebind)
+                break;
+            }
+            if (!newlist)
+              ret_err(gen_err);
+          }
+          else
+          {
+            newlist = opt_malloc(sizeof(struct server));
+            memset(newlist, 0, sizeof(struct server));
 #ifdef HAVE_LOOP
-	    newlist->uid = rand32();
+            newlist->uid = rand32();
 #endif
-	  }
+          }
+        }
+
+        if (option == LOPT_HASH_ADDRESS || option == LOPT_HASH_ADDRESS_HIGH || option == LOPT_HASH_ADDRESS_ULTRA_HIGH || 
+		  option == LOPT_REDIS_HASH_MATCH || option == LOPT_REDIS_HASH_MATCH_HIGH || option == LOPT_REDIS_HASH_MATCH_ULTRA_HIGH)
+          newlist->flags |= SERV_HASH_DOMAIN;
+
+        newlist->prio = PRIO_REG;
+        if (option == LOPT_SERVER_BF_HIGH || option == LOPT_SERVER_HIGH || option == LOPT_ADDRESS_HIGH || option == LOPT_REDIS_MATCH_HIGH || option == LOPT_REDIS_HASH_MATCH_HIGH || option == LOPT_SERVER_BF_EXACT_HIGH)
+          newlist->prio = PRIO_HIGH;
+		if (option == LOPT_SERVER_BF_ULTRA_HIGH || option == LOPT_SERVER_ULTRA_HIGH || option == LOPT_ADDRESS_ULTRA_HIGH || option == LOPT_REDIS_MATCH_ULTRA_HIGH || option == LOPT_REDIS_HASH_MATCH_ULTRA_HIGH || option == LOPT_SERVER_BF_EXACT_ULTRA_HIGH)
+		  newlist->prio = PRIO_UHIGH;
 	
 	if (servers_only && option == 'S')
 	  newlist->flags |= SERV_FROM_FILE;
 	
-	if (option == 'A')
+	if (option == 'A' || option == LOPT_HASH_ADDRESS || option == LOPT_HASH_ADDRESS_HIGH || option == LOPT_HASH_ADDRESS_ULTRA_HIGH || option == LOPT_ADDRESS_HIGH || option == LOPT_ADDRESS_ULTRA_HIGH)
 	  {
 	    newlist->flags |= SERV_LITERAL_ADDRESS;
 	    if (!(newlist->flags & SERV_TYPE))
@@ -2611,18 +3207,89 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	    if (!(newlist->flags & SERV_NO_REBIND))
 	      newlist->flags |= SERV_NO_ADDR; /* no server */
 	  }
-
-	else if (strcmp(arg, "#") == 0)
-	  newlist->flags |= SERV_USE_RESOLV; /* treat in ordinary way */
 	else
 	  {
-	    char *err = parse_server(arg, &newlist->addr, &newlist->source_addr, newlist->interface, &newlist->flags);
-	    if (err)
-	      {
-	        server_list_free(newlist);
-	        ret_err(err);
-	      }
-	  }
+            if (option == 'A' || option == 'S' || option == LOPT_HASH_ADDRESS || option == LOPT_HASH_ADDRESS_HIGH || option == LOPT_HASH_ADDRESS_ULTRA_HIGH ||
+				option == LOPT_REDIS_MATCH || option == LOPT_REDIS_HASH_MATCH || option == LOPT_REDIS_MATCH_HIGH || option == LOPT_REDIS_HASH_MATCH_HIGH || option == LOPT_REDIS_MATCH_ULTRA_HIGH || option == LOPT_REDIS_HASH_MATCH_ULTRA_HIGH ||
+				option == LOPT_SERVER_BF || option == LOPT_SERVER_BF_HIGH  || option == LOPT_SERVER_BF_ULTRA_HIGH || option == LOPT_SERVER_HIGH || option == LOPT_SERVER_ULTRA_HIGH || option == LOPT_ADDRESS_HIGH || option == LOPT_ADDRESS_ULTRA_HIGH || option == LOPT_RE_MATCH || option == LOPT_RE_MATCH_HIGH || option == LOPT_RE_MATCH_ULTRA_HIGH ||
+        option == LOPT_SERVER_BF_EXACT || option == LOPT_SERVER_BF_EXACT_HIGH || option == LOPT_SERVER_BF_EXACT_ULTRA_HIGH ||
+        option == LOPT_REDIS_ZSET_MATCH || option == LOPT_REDIS_ZSET_MATCH_HIGH) {
+              newlist->source_mac_addrs = NULL;
+              newlist->labels = NULL;
+              char* mac_dilem = strchr(arg, '%');
+              char* label_dilem = strchr(arg, '$');
+              if (mac_dilem && label_dilem) {
+              // mac and label cannot co-exist
+                ret_err(gen_err);
+              }
+              while (mac_dilem) {
+                char* next_mac_dilem = strchr(mac_dilem + 1, '%');
+                if (next_mac_dilem && next_mac_dilem - mac_dilem != 18) {
+                  // not a valid mac address
+                  mac_dilem = next_mac_dilem;
+                  continue;
+                }
+                if (!next_mac_dilem && strlen(mac_dilem) != 18) {
+                  // not a valid mac address
+                  mac_dilem = next_mac_dilem;
+                  continue;
+                }
+                struct mac_address_label *mac_address_entry = opt_malloc(sizeof(struct mac_address_label));
+                strncpy(mac_address_entry->macAddress, mac_dilem + 1, 17);
+                mac_address_entry->macAddress[17] = '\0';
+                // add new mac address entry to the head of macaddr linked list
+                mac_address_entry->next = newlist->source_mac_addrs;
+                newlist->source_mac_addrs = mac_address_entry;
+                *mac_dilem = '\0'; // cut arg string to prevent error from parse_server
+                mac_dilem = next_mac_dilem;
+              }
+              while (label_dilem) {
+                char* next_label_dilem = strchr(label_dilem + 1, '$');
+                struct label_t *label_entry = opt_malloc(sizeof(struct label_t));
+                if (*(label_dilem + 1) == '*') {
+                  label_entry->match_only = 1;
+                  label_dilem++;
+                } else {
+                  label_entry->match_only = 0;
+                }
+                if (*(label_dilem + 1) == '!') {
+                  label_entry->negation = 1;
+                  label_dilem++;
+                } else {
+                  label_entry->negation = 0;
+                }
+                if (next_label_dilem) {
+                  int name_len = next_label_dilem - label_dilem - 1;
+                  label_entry->name = opt_malloc(name_len + 1);
+                  strncpy(label_entry->name, label_dilem + 1, name_len);
+                  label_entry->name[name_len] = '\0';
+                } else {
+                  int name_len = strlen(label_dilem + 1);
+                  label_entry->name = opt_malloc(name_len + 1);
+                  strncpy(label_entry->name, label_dilem + 1, name_len);
+                  label_entry->name[name_len] = '\0';
+                }
+                label_entry->next = newlist->labels;
+                newlist->labels = label_entry;
+                *label_dilem = '\0'; // cut arg string to prevent error from parse_server
+                label_dilem = next_label_dilem;
+              }
+            }
+
+            if (strcmp(arg, "#") == 0)
+            {
+              newlist->flags |= SERV_USE_RESOLV; /* treat in ordinary way */
+              if (newlist->flags & SERV_LITERAL_ADDRESS)
+                ret_err(gen_err);
+            }
+            else
+            {
+              char *err = parse_server(arg, &newlist->addr, &newlist->source_addr, newlist->interface, &newlist->flags);
+              if (err)
+                ret_err(err);
+            }
+          }
+	    
 	
 	serv = newlist;
 	while (serv->next)
@@ -2678,6 +3345,7 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
       }
 
     case LOPT_IPSET: /* --ipset */
+	case LOPT_REDIS_IPSET:
 #ifndef HAVE_IPSET
       ret_err(_("recompile with HAVE_IPSET defined to enable ipset directives"));
       break;
@@ -2708,6 +3376,8 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 		 ipsets = ipsets->next;
 		 memset(ipsets, 0, sizeof(struct ipsets));
 		 ipsets->domain = domain;
+		 if (option == LOPT_REDIS_IPSET)
+		 	ipsets->use_redis = 1;
 		 arg = end;
 	       }
 	   } 
@@ -2768,7 +3438,24 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	  }
 	break;
       }
-      
+    case LOPT_L1_CACHE_SIZE: /* --l1-cache-size */
+      {
+	int size;
+	
+	if (!atoi_check(arg, &size))
+	  ret_err(gen_err);
+	else
+	  {
+	    /* zero is OK, and means no caching. */
+	    
+	    if (size < 0)
+	      size = 0;
+	    if (size > 5000000)
+	      size = 5000000;
+            daemon->l1_cachesize = size;
+	  }
+	  break;
+      }
     case 'p':  /* --port */
       if (!atoi_check16(arg, &daemon->port))
 	ret_err(gen_err);
@@ -2828,6 +3515,8 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
     case LOPT_MAXCTTL: /* --max-cache-ttl */
     case LOPT_AUTHTTL: /* --auth-ttl */
     case LOPT_DHCPTTL: /* --dhcp-ttl */
+    case LOPT_L1_MINCTTL: /* --min-l1-cache-ttl */
+    case LOPT_L1_MAXCTTL: /* --max-l1-cache-ttl */
       {
 	int ttl;
 	if (!atoi_check(arg, &ttl))
@@ -2844,6 +3533,10 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	  }
 	else if (option == LOPT_MAXCTTL)
 	  daemon->max_cache_ttl = (unsigned long)ttl;
+	else if (option == LOPT_L1_MINCTTL)
+	  daemon->min_l1_cache_ttl = (unsigned long)ttl < MIN_L1_CACHE_TTL? MIN_L1_CACHE_TTL : (unsigned long)ttl;
+	else if (option == LOPT_L1_MAXCTTL)
+	  daemon->max_l1_cache_ttl = (unsigned long)ttl > MAX_L1_CACHE_TTL ? MAX_L1_CACHE_TTL : (unsigned long)ttl;
 	else if (option == LOPT_AUTHTTL)
 	  daemon->auth_ttl = (unsigned long)ttl;
 	else if (option == LOPT_DHCPTTL)
@@ -4114,6 +4807,17 @@ err:
 	char *alias, *target, *last, *pen;
 	int ttl = -1;
 
+	struct label_t* labels = parse_labels(arg);
+
+	// cut off labels
+	char *pos = strchr(arg, '$');
+	if (pos) {
+	  char *newarg = opt_malloc(pos - arg + 1);
+	  strncpy(newarg, arg, pos-arg);
+	  newarg[pos-arg+1] = '\0';
+	  arg = newarg;
+	}
+
 	for (last = pen = NULL, comma = arg; comma; comma = split(comma))
 	  {
 	    pen = last;
@@ -4122,7 +4826,7 @@ err:
 
 	if (!pen)
 	  ret_err(_("bad CNAME"));
-	
+
 	if (pen != arg && atoi_check(last, &ttl))
 	  last = pen;
 	  	
@@ -4153,6 +4857,7 @@ err:
 	    new->alias = alias;
 	    new->target = target;
 	    new->ttl = ttl;
+	    new->labels = labels;
 
 	    for (arg += arglen+1; *arg && isspace(*arg); arg++);
 	  }
@@ -5001,6 +5706,40 @@ void reread_dhcp(void)
 }
 #endif
 
+void flatten_groups(struct label_t **source) {
+  int changed = 0;
+  for (struct group_label *gg = daemon->group_groups; gg != NULL; gg = gg->next) {
+    int matched = 0;
+    for (struct label_t *l = *source; l != NULL; l = l->next) {
+      if (strcmp(l->name, gg->name) == 0) {
+        matched = 1;
+        break;
+      }
+    }
+    if (matched) {
+      for (struct label_t *l = gg->labels; l != NULL; l = l->next) {
+        int exists = 0;
+        for (struct label_t *l2 = *source; l2 != NULL; l2 = l2->next) {
+          if (strcmp(l->name, l2->name) == 0) {
+            exists = 1;
+            break;
+          }
+        }
+        if (exists == 0) {
+          struct label_t *l_copy = opt_malloc(sizeof(struct label_t));
+          memset(l_copy, 0, sizeof(struct label_t));
+          l_copy->name = l->name;
+          l_copy->next = *source;
+          *source = l_copy;
+          changed = 1;
+        }
+      }
+    }
+  }
+  if (changed != 0)
+    flatten_groups(source);
+}
+
 void read_opts(int argc, char **argv, char *compile_opts)
 {
   size_t argbuf_size = MAXDNAME;
@@ -5036,6 +5775,8 @@ void read_opts(int argc, char **argv, char *compile_opts)
   daemon->soa_expiry = SOA_EXPIRY;
   daemon->max_port = MAX_PORT;
   daemon->min_port = MIN_PORT;
+  daemon->min_l1_cache_ttl = MIN_L1_CACHE_TTL;
+  daemon->max_l1_cache_ttl = MAX_L1_CACHE_TTL;
 
 #ifndef NO_ID
   add_txt("version.bind", "dnsmasq-" VERSION, 0 );
@@ -5328,9 +6069,90 @@ void read_opts(int argc, char **argv, char *compile_opts)
   if (daemon->if_names || daemon->if_except || daemon->if_addrs || daemon->authserver)
     reset_option_bool(OPT_LOCAL_SERVICE); 
 
+  // join mac-address-group with group-group
+  for (struct mac_address_label *mal = daemon->mac_addr_groups; mal != NULL; mal = mal->next)
+    flatten_groups(&mal->labels);
+
+  // join src-address-group with group-group
+  for (struct ip_address_label *sal = daemon->src_addr_groups; sal != NULL; sal = sal->next)
+    flatten_groups(&sal->labels);
+
+  // join mac-address-tag with tag-tag
+  for (struct mac_address_label *mal = daemon->mac_addr_labels; mal != NULL; mal = mal->next) {
+    struct label_t *extra_labels = NULL;
+    struct label_t *tail = NULL;
+    for (struct group_label *tag_tag = daemon->tag_tags; tag_tag != NULL; tag_tag = tag_tag->next) {
+      int matched = 0;
+      for (struct label_t *l = mal->labels; l != NULL; l = l->next) {
+        if (strcmp(tag_tag->name, l->name) == 0 && l->negation == 0) {
+          matched = 1;
+          break;
+        }
+      }
+      if (matched) {
+        for (struct label_t *l = tag_tag->labels; l != NULL; l = l->next) {
+          struct label_t *l_copy = opt_malloc(sizeof(struct label_t));
+          memset(l_copy, 0, sizeof(struct label_t));
+          l_copy->name = l->name;
+          l_copy->match_only = l->match_only;
+          l_copy->negation = l->negation;
+          l_copy->next = extra_labels;
+          if (extra_labels == NULL)
+            tail = l_copy;
+          extra_labels = l_copy;
+        }
+      }
+    }
+    if (extra_labels != NULL) {
+      tail->next = mal->labels;
+      mal->labels = extra_labels;
+    }
+  }
+  // join group-tag with tag-tag
+  for (struct group_label *gl = daemon->group_labels; gl != NULL; gl = gl->next) {
+    struct label_t *extra_labels = NULL;
+    struct label_t *tail = NULL;
+    for (struct group_label *tag_tag = daemon->tag_tags; tag_tag != NULL; tag_tag = tag_tag->next) {
+      int matched = 0;
+      for (struct label_t *l = gl->labels; l != NULL; l = l->next) {
+        if (strcmp(tag_tag->name, l->name) == 0 && l->negation == 0) {
+          matched = 1;
+          break;
+        }
+      }
+      if (matched) {
+        for (struct label_t *l = tag_tag->labels; l != NULL; l = l->next) {
+          struct label_t *l_copy = opt_malloc(sizeof(struct label_t));
+          memset(l_copy, 0, sizeof(struct label_t));
+          l_copy->name = l->name;
+          l_copy->match_only = l->match_only;
+          l_copy->negation = l->negation;
+          l_copy->next = extra_labels;
+          if (extra_labels == NULL)
+            tail = l_copy;
+          extra_labels = l_copy;
+        }
+      }
+    }
+    if (extra_labels != NULL) {
+      tail->next = gl->labels;
+      gl->labels = extra_labels;
+    }
+  }
+
+    
+  if (daemon->min_cache_ttl > daemon->max_cache_ttl)
+    die(_("min-cache-ttl (%lu) is greater than max-cache-ttl (%lu)"),
+        (unsigned long)daemon->min_cache_ttl,
+        (unsigned long)daemon->max_cache_ttl);
+
+  if (daemon->l1_cachesize == 0) {
+	daemon->l1_cachesize = daemon->cachesize / 10; // default to 10% of cachesize
+  }
+
   if (testmode)
     {
       fprintf(stderr, "dnsmasq: %s.\n", _("syntax check OK"));
       exit(0);
     }
-}  
+}

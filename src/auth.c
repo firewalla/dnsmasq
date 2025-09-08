@@ -127,6 +127,22 @@ size_t answer_auth(struct dns_header *header, char *limit, size_t qlen, time_t n
   /* now process each question, answers go in RRs after the question */
   p = (unsigned char *)(header+1);
 
+  /* match cname policy labels */
+  char mac_str[18];
+  struct in_addr *ipv4_addr = NULL;
+  struct in6_addr *ipv6_addr = NULL;
+  char v4_str[INET_ADDRSTRLEN];
+  char v6_str[INET6_ADDRSTRLEN];
+  memset(v4_str, 0, INET_ADDRSTRLEN);
+  memset(v6_str, 0, INET6_ADDRSTRLEN);
+
+  char subdomains[MAX_SUB_DOMAINS][MAX_DOMAIN_LEN];
+  size_t subdomain_cnt = 0;
+  convert_mac_and_ipv4(peer_addr, now, mac_str, &ipv4_addr, &ipv6_addr, v4_str, v6_str);
+
+  /* get connection labels */
+  struct label_match_desc *desc = get_matched_labels(mac_str, ipv4_addr, v4_str, daemon->namebuff, subdomains, &subdomain_cnt);
+
   for (q = ntohs(header->qdcount); q != 0; q--)
     {
       unsigned int flag = 0;
@@ -502,7 +518,7 @@ size_t answer_auth(struct dns_header *header, char *limit, size_t qlen, time_t n
 		   }
 	      } while ((crecp = cache_find_by_name(crecp, name, now, F_IPV4 | F_IPV6)));
 	}
-      
+
       /* Only supply CNAME if no record for any type is known. */
       if (nxdomain)
 	{
@@ -512,7 +528,19 @@ size_t answer_auth(struct dns_header *header, char *limit, size_t qlen, time_t n
 	     we match b.simon to _both_ *.simon and b.simon
 	     but return a longer (better) match to b.simon.
 	  */  
-	  for (wclen = 0, candidate = NULL, a = daemon->cnames; a; a = a->next)
+	  for (wclen = 0, candidate = NULL, a = daemon->cnames; a; a = a->next){
+	    // skip if labels dismatch
+	    if (desc == NULL && a->labels != NULL) {
+	      continue;
+	    }
+
+	    int match_type = MATCH_ALL;
+	    int match_policy_id = 0;
+	    unsigned int match_len = 0;
+	    if (!per_device_domain_matched(mac_str, NULL, a->labels, desc, &match_type, &match_len, &match_policy_id)) {
+	      continue;
+	    }
+
 	    if (a->alias[0] == '*')
 	      {
 		char *test = name;
@@ -538,6 +566,7 @@ size_t answer_auth(struct dns_header *header, char *limit, size_t qlen, time_t n
 		wclen = strlen(a->alias);
 		candidate = a;
 	      }
+	  }
 	  
 	  if (candidate)
 	    {
@@ -756,8 +785,20 @@ size_t answer_auth(struct dns_header *header, char *limit, size_t qlen, time_t n
 		if (cut)
 		  *cut = '.'; 
 	      }
-             
-	  for (a = daemon->cnames; a; a = a->next)
+
+	  for (a = daemon->cnames; a; a = a->next) {
+	    // skip if labels dismatch
+	    if (desc == NULL && a->labels != NULL) {
+	      continue;
+	    }
+
+	    int match_type = MATCH_ALL;
+	    int match_policy_id = 0;
+	    unsigned int match_len = 0;
+	    if (!per_device_domain_matched(mac_str, NULL, a->labels, desc, &match_type, &match_len, &match_policy_id)) {
+	      continue;
+	    }
+
 	    if (in_zone(zone, a->alias, &cut))
 	      {
 		strcpy(name, a->target);
@@ -775,7 +816,10 @@ size_t answer_auth(struct dns_header *header, char *limit, size_t qlen, time_t n
 					T_CNAME, C_IN, "d",  cut ? a->alias : NULL, name))
 		  anscount++;
 	      }
-	
+	  }
+
+	  free_label_match_desc(desc);
+
 	  cache_enumerate(1);
 	  while ((crecp = cache_enumerate(0)))
 	    {
