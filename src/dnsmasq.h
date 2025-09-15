@@ -51,6 +51,7 @@
 /* get these before config.h  for IPv6 stuff... */
 #include <sys/types.h> 
 #include <sys/socket.h>
+#include <stdbool.h>
 
 #ifdef __APPLE__
 /* Define before netinet/in.h to select API. OSX Lion onwards. */
@@ -64,6 +65,7 @@
 #include "config.h"
 #include "ip6addr.h"
 #include "metrics.h"
+#include "tre/tre.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -105,6 +107,8 @@ typedef unsigned long long u64;
 #include <sys/un.h>
 #include <limits.h>
 #include <net/if.h>
+#include <linux/sockios.h>     /* SIOCETHTOOL */
+#include <linux/ethtool.h>     /* ETHTOOL_GPERMADDR */
 #if defined(HAVE_SOLARIS_NETWORK) && !defined(ifr_mtu)
 /* Some solaris net/if./h omit this. */
 #  define ifr_mtu  ifr_ifru.ifru_metric
@@ -161,6 +165,7 @@ extern int capget(cap_user_header_t header, cap_user_data_t data);
 #  include <nettle/nettle-meta.h>
 #endif
 
+
 /* daemon is function in the C library.... */
 #define daemon dnsmasq_daemon
 
@@ -205,6 +210,7 @@ struct event_desc {
 #define EC_FILE        3
 #define EC_NOMEM       4
 #define EC_MISC        5
+#define EC_PERM        6
 #define EC_INIT_OFFSET 10
 
 #define OPT_BOGUSPRIV      0
@@ -372,6 +378,7 @@ struct cname {
   int ttl, flag;
   char *alias, *target;
   struct cname *next, *targetp;
+  struct label_t *labels;
 }; 
 
 struct ds_config {
@@ -443,11 +450,13 @@ struct blockdata {
 
 struct crec { 
   struct crec *next, *prev, *hash_next;
+  struct label_t *labels;
   union all_addr addr;
   time_t ttd; /* time to die */
   /* used as class if DNSKEY/DS, index to source for F_HOSTS */
   unsigned int uid; 
   unsigned int flags;
+
   union {
     char sname[SMALLDNAME];
     union bigname *bname;
@@ -529,6 +538,25 @@ union mysockaddr {
 #define SERV_LOOP           8192  /* server causes forwarding loop */
 #define SERV_DO_DNSSEC     16384  /* Validate DNSSEC when using this server */
 #define SERV_GOT_TCP       32768  /* Got some data from the TCP connection */
+#define SERV_HASH_DOMAIN   65536  /* If server has hash domain */
+#define SERV_REDIS_MATCH   131072  /* If matching target is a redis set */
+#define SERV_BF_MATCH      262144  /* If matching target is a bloom filter */
+#define SERV_RE_MATCH      524288 /* If matching target is a regular expression */
+#define SERV_REDIS_ZSET    1048576 /* If matching target is a redis zset */
+
+#define MATCH_MAC              1  /* server/address matches mac-address-tag */
+#define MATCH_MAC_GROUP        2  /* server/address matches mac-address-group */
+#define MATCH_NET              4  /* server/address matches mac-address-tag on 00:00:00:00:00:00 */
+#define MATCH_NET_GROUP        8  /* server/address matches mac-address-group on 00:00:00:00:00 */
+#define MATCH_ALL             16  /* server/address matches mac-address-tag or mac-address-group on FF:FF:FF:FF:FF:FF */
+
+#define PRIO_LOW               1
+#define PRIO_REG               2
+#define PRIO_HIGH              3
+#define PRIO_UHIGH             4
+
+#define REDIS_CHANNEL_BF_SERV_MATCH "bf_server_match"
+
 
 struct serverfd {
   int fd;
@@ -542,18 +570,74 @@ struct randfd {
   int fd;
   unsigned short refcount, family;
 };
+
+struct label_t {
+  int negation;
+  char *name;
+  int match_only;
+  struct label_t *next;
+};
+
+struct mac_address_label {
+  char macAddress[18];
+  struct label_t *labels;
+  int policy_id;
+  struct mac_address_label *next;
+  char* domain;
+  int use_redis;
+};
+
+struct ip_address_label {
+  char *ip_str;
+  struct in_addr ip_address;
+  int mask;
+  struct label_t *labels;
+  struct ip_address_label *next;
+  int use_redis;
+};
+
+struct mark_label {
+  unsigned int mark;
+  struct label_t *labels;
+  struct mark_label *next;
+};
+
+struct group_label {
+  char *name;
+  struct label_t *labels;
+  int policy_id;
+  struct group_label *next;
+  char* domain;
+  int use_redis;
+};
+
+struct label_match_desc {
+  struct label_t *label;
+  int match_type;
+  int policy_id;
+  unsigned int match_len;
+  struct label_match_desc *next;
+};
   
 struct server {
   union mysockaddr addr, source_addr;
   char interface[IF_NAMESIZE+1];
   struct serverfd *sfd; 
-  char *domain; /* set if this server only handles a domain. */ 
+  char *domain; /* set if this server only handles a domain. */
+  struct mac_address_label* source_mac_addrs; /* set if this server only handles domain requests from mac addresses in this linked list */
+  struct label_t *labels; /* set if this server only handles domain requests with labels in this linked list */
   int flags, tcpfd, edns_pktsz;
   time_t pktsz_reduced;
   unsigned int queries, failed_queries;
 #ifdef HAVE_LOOP
   u32 uid;
 #endif
+  unsigned int prio;
+  void *bf;
+  char* allow_set;
+  char* block_set;
+  char* fallthrough_set;
+  regex_t regex;
   struct server *next; 
 };
 
@@ -561,6 +645,7 @@ struct ipsets {
   char **sets;
   char *domain;
   struct ipsets *next;
+  int use_redis;
 };
 
 struct irec {
@@ -668,12 +753,14 @@ struct frec {
     struct frec_src *next;
   } frec_src;
   struct server *sentto; /* NULL means free */
+  struct server *pref; /* NULL means no preferred server */
   struct randfd *rfd4;
   struct randfd *rfd6;
   unsigned short new_id;
   int fd, forwardall, flags;
   time_t time;
   unsigned char *hash[HASH_SIZE];
+  unsigned int mark;
 #ifdef HAVE_DNSSEC 
   int class, work_counter;
   struct blockdata *stash; /* Saved reply, whilst we validate */
@@ -1036,6 +1123,14 @@ extern struct daemon {
   struct iname *if_names, *if_addrs, *if_except, *dhcp_except, *auth_peers, *tftp_interfaces;
   struct bogus_addr *bogus_addr, *ignore_addr;
   struct server *servers;
+  struct mac_address_label *mac_addr_labels;
+  struct mac_address_label *mac_addr_groups;
+  struct ip_address_label *src_addr_groups;
+  struct group_label *group_labels;
+  struct group_label *group_groups;
+  struct group_label *tag_tags;
+  struct mark_label *mark_labels;
+  void *dpso;
   struct ipsets *ipsets;
   int log_fac; /* log facility */
   char *log_file; /* optional log file */
@@ -1166,6 +1261,11 @@ extern struct daemon {
 #endif
 } *daemon;
 
+/* loaded from dnsproxy.so */
+extern void* (*dnsproxy_init)(int count, double rate);
+extern int (*dnsproxy_import)(void*, char*);
+extern int (*dnsproxy_check)(void*, char*, size_t);
+
 /* cache.c */
 void cache_init(void);
 void next_uid(struct crec *crecp);
@@ -1228,7 +1328,7 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name,
 		      int no_cache_dnssec, int secure, int *doctored);
 size_t answer_request(struct dns_header *header, char *limit, size_t qlen,  
 		      struct in_addr local_addr, struct in_addr local_netmask, 
-		      time_t now, int ad_reqd, int do_bit, int have_pseudoheader);
+		      time_t now, union mysockaddr *peer_addr, int ad_reqd, int do_bit, int have_pseudoheader);
 int check_for_bogus_wildcard(struct dns_header *header, size_t qlen, char *name, 
 			     struct bogus_addr *baddr, time_t now);
 int check_for_ignored_address(struct dns_header *header, size_t qlen, struct bogus_addr *baddr);
@@ -1335,6 +1435,9 @@ char *parse_server(char *arg, union mysockaddr *addr,
 int option_read_dynfile(char *file, int flags);
 
 /* forward.c */
+#define MAX_DOMAIN_LEN (256)
+#define MAX_SUB_DOMAINS (5)
+size_t get_subdomains (const char *domain, char out[][MAX_DOMAIN_LEN], size_t out_size);
 void reply_query(int fd, int family, time_t now);
 void receive_query(struct listener *listen, time_t now);
 unsigned char *tcp_request(int confd, time_t now,
@@ -1347,6 +1450,10 @@ int send_from(int fd, int nowild, char *packet, size_t len,
 void resend_query(void);
 struct randfd *allocate_rfd(int family);
 void free_rfd(struct randfd *rfd);
+struct label_match_desc* get_matched_labels(char *mac_str, struct in_addr *ipv4, char *v4_str, char *qdomain, char subdomains[][MAX_DOMAIN_LEN], size_t *subdomain_cnt);
+bool per_device_domain_matched (char* mac, struct mac_address_label *source_mac_addrs, struct label_t *labels, struct label_match_desc *label_match_descs, int *match_type, unsigned int *match_len, int *policy_id);
+void convert_mac_and_ipv4(union mysockaddr *source_addr, time_t now, char *mac_str, struct in_addr **ipv4, struct in6_addr **ipv6, char* v4_str, char* v6_str);
+void free_label_match_desc(struct label_match_desc* desc);
 
 /* network.c */
 int indextoname(int fd, int index, char *name);
@@ -1463,6 +1570,7 @@ void queue_event(int event);
 void send_alarm(time_t event, time_t now);
 void send_event(int fd, int event, int data, char *msg);
 void clear_cache_and_reload(time_t now);
+int verify_platform();
 
 /* netlink.c */
 #ifdef HAVE_LINUX_NETWORK

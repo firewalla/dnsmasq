@@ -225,6 +225,7 @@ static void cache_free(struct crec *crecp)
     cache_head = crecp;
   crecp->prev = cache_tail;
   crecp->next = NULL;
+  crecp->labels = NULL;
   cache_tail = crecp;
   
   /* retrieve big name for further use. */
@@ -1238,6 +1239,7 @@ void cache_reload(void)
 	cache->name.namep = a->alias;
 	cache->addr.cname.target.name = a->target;
 	cache->addr.cname.is_name_ptr = 1;
+	cache->labels = a->labels;
 	cache->uid = UID_NONE;
 	cache_hash(cache);
 	make_non_terminals(cache);

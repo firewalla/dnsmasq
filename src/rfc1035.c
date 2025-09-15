@@ -16,131 +16,131 @@
 
 #include "dnsmasq.h"
 
-int extract_name(struct dns_header *header, size_t plen, unsigned char **pp, 
-		 char *name, int isExtract, int extrabytes)
+int extract_name(struct dns_header *header, size_t plen, unsigned char **pp,
+								 char *name, int isExtract, int extrabytes)
 {
-  unsigned char *cp = (unsigned char *)name, *p = *pp, *p1 = NULL;
-  unsigned int j, l, namelen = 0, hops = 0;
-  int retvalue = 1;
-  
-  if (isExtract)
-    *cp = 0;
+	unsigned char *cp = (unsigned char *)name, *p = *pp, *p1 = NULL;
+	unsigned int j, l, namelen = 0, hops = 0;
+	int retvalue = 1;
 
-  while (1)
-    { 
-      unsigned int label_type;
+	if (isExtract)
+		*cp = 0;
 
-      if (!CHECK_LEN(header, p, plen, 1))
-	return 0;
-      
-      if ((l = *p++) == 0) 
-	/* end marker */
+	while (1)
 	{
-	  /* check that there are the correct no. of bytes after the name */
-	  if (!CHECK_LEN(header, p1 ? p1 : p, plen, extrabytes))
-	    return 0;
-	  
-	  if (isExtract)
-	    {
-	      if (cp != (unsigned char *)name)
-		cp--;
-	      *cp = 0; /* terminate: lose final period */
-	    }
-	  else if (*cp != 0)
-	    retvalue = 2;
-	  
-	  if (p1) /* we jumped via compression */
-	    *pp = p1;
-	  else
-	    *pp = p;
-	  
-	  return retvalue;
-	}
+		unsigned int label_type;
 
-      label_type = l & 0xc0;
-      
-      if (label_type == 0xc0) /* pointer */
-	{ 
-	  if (!CHECK_LEN(header, p, plen, 1))
-	    return 0;
-	      
-	  /* get offset */
-	  l = (l&0x3f) << 8;
-	  l |= *p++;
-	  
-	  if (!p1) /* first jump, save location to go back to */
-	    p1 = p;
-	      
-	  hops++; /* break malicious infinite loops */
-	  if (hops > 255)
-	    return 0;
-	  
-	  p = l + (unsigned char *)header;
-	}
-      else if (label_type == 0x00)
-	{ /* label_type = 0 -> label. */
-	  namelen += l + 1; /* include period */
-	  if (namelen >= MAXDNAME)
-	    return 0;
-	  if (!CHECK_LEN(header, p, plen, l))
-	    return 0;
-	  
-	  for(j=0; j<l; j++, p++)
-	    if (isExtract)
-	      {
-		unsigned char c = *p;
+		if (!CHECK_LEN(header, p, plen, 1))
+			return 0;
+
+		if ((l = *p++) == 0)
+		/* end marker */
+		{
+			/* check that there are the correct no. of bytes after the name */
+			if (!CHECK_LEN(header, p1 ? p1 : p, plen, extrabytes))
+				return 0;
+
+			if (isExtract)
+			{
+				if (cp != (unsigned char *)name)
+					cp--;
+				*cp = 0; /* terminate: lose final period */
+			}
+			else if (*cp != 0)
+				retvalue = 2;
+
+			if (p1) /* we jumped via compression */
+				*pp = p1;
+			else
+				*pp = p;
+
+			return retvalue;
+		}
+
+		label_type = l & 0xc0;
+
+		if (label_type == 0xc0) /* pointer */
+		{
+			if (!CHECK_LEN(header, p, plen, 1))
+				return 0;
+
+			/* get offset */
+			l = (l & 0x3f) << 8;
+			l |= *p++;
+
+			if (!p1) /* first jump, save location to go back to */
+				p1 = p;
+
+			hops++; /* break malicious infinite loops */
+			if (hops > 255)
+				return 0;
+
+			p = l + (unsigned char *)header;
+		}
+		else if (label_type == 0x00)
+		{										/* label_type = 0 -> label. */
+			namelen += l + 1; /* include period */
+			if (namelen >= MAXDNAME)
+				return 0;
+			if (!CHECK_LEN(header, p, plen, l))
+				return 0;
+
+			for (j = 0; j < l; j++, p++)
+				if (isExtract)
+				{
+					unsigned char c = *p;
 #ifdef HAVE_DNSSEC
-		if (option_bool(OPT_DNSSEC_VALID))
-		  {
-		    if (c == 0 || c == '.' || c == NAME_ESCAPE)
-		      {
-			*cp++ = NAME_ESCAPE;
-			*cp++ = c+1;
-		      }
-		    else
-		      *cp++ = c; 
-		  }
-		else
+					if (option_bool(OPT_DNSSEC_VALID))
+					{
+						if (c == 0 || c == '.' || c == NAME_ESCAPE)
+						{
+							*cp++ = NAME_ESCAPE;
+							*cp++ = c + 1;
+						}
+						else
+							*cp++ = c;
+					}
+					else
 #endif
-		if (c != 0 && c != '.')
-		  *cp++ = c;
-		else
-		  return 0;
-	      }
-	    else 
-	      {
-		unsigned char c1 = *cp, c2 = *p;
-		
-		if (c1 == 0)
-		  retvalue = 2;
-		else 
-		  {
-		    cp++;
-		    if (c1 >= 'A' && c1 <= 'Z')
-		      c1 += 'a' - 'A';
+					if (c != 0 && c != '.')
+						*cp++ = c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c;
+					else
+						return 0;
+				}
+				else
+				{
+					unsigned char c1 = *cp, c2 = *p;
+
+					if (c1 == 0)
+						retvalue = 2;
+					else
+					{
+						cp++;
+						if (c1 >= 'A' && c1 <= 'Z')
+							c1 += 'a' - 'A';
 #ifdef HAVE_DNSSEC
-		    if (option_bool(OPT_DNSSEC_VALID) && c1 == NAME_ESCAPE)
-		      c1 = (*cp++)-1;
+						if (option_bool(OPT_DNSSEC_VALID) && c1 == NAME_ESCAPE)
+							c1 = (*cp++) - 1;
 #endif
-		    
-		    if (c2 >= 'A' && c2 <= 'Z')
-		      c2 += 'a' - 'A';
-		     
-		    if (c1 != c2)
-		      retvalue =  2;
-		  }
-	      }
-	    
-	  if (isExtract)
-	    *cp++ = '.';
-	  else if (*cp != 0 && *cp++ != '.')
-	    retvalue = 2;
+
+						if (c2 >= 'A' && c2 <= 'Z')
+							c2 += 'a' - 'A';
+
+						if (c1 != c2)
+							retvalue = 2;
+					}
+				}
+
+			if (isExtract)
+				*cp++ = '.';
+			else if (*cp != 0 && *cp++ != '.')
+				retvalue = 2;
+		}
+		else
+			return 0; /* label types 0x40 and 0x80 not supported */
 	}
-      else
-	return 0; /* label types 0x40 and 0x80 not supported */
-    }
 }
- 
+
 /* Max size of input string (for IPv6) is 75 chars.) */
 #define MAXARPANAME 75
 int in_arpa_name_2_addr(char *namein, union all_addr *addrp)
@@ -537,11 +537,19 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
   int i, j, qtype, qclass, aqtype, aqclass, ardlen, res, searched_soa = 0;
   unsigned long ttl = 0;
   union all_addr addr;
+  int cache_enabled = 0;
 #ifdef HAVE_IPSET
   char **ipsets_cur;
 #else
   (void)ipsets; /* unused */
 #endif
+
+  if (!(header->hb3 & HB3_TC) &&
+    !(header->hb4 & HB4_CD) &&
+    (header->hb4 & HB4_RA) &&
+    !no_cache_dnssec) {
+    cache_enabled = 1;
+  }
 
   
   cache_start_insert();
@@ -655,7 +663,8 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
 			  goto cname_loop;
 			}
 		      
-		      cache_insert(name, &addr, C_IN, now, cttl, name_encoding | secflag | F_REVERSE);
+		      if (cache_enabled)
+		        cache_insert(name, &addr, C_IN, now, cttl, name_encoding | secflag | F_REVERSE);
 		      found = 1; 
 		    }
 		  
@@ -672,7 +681,7 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
 		  searched_soa = 1;
 		  ttl = find_soa(header, qlen, NULL, doctored);
 		}
-	      if (ttl)
+	      if (ttl && cache_enabled)
 		cache_insert(NULL, &addr, C_IN, now, ttl, name_encoding | F_REVERSE | F_NEG | flags | (secure ?  F_DNSSECOK : 0));	
 	    }
 	}
@@ -736,7 +745,7 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
 		      if (!cname_count--)
 			return 0; /* looped CNAMES */
 
-		      if ((newc = cache_insert(name, NULL, C_IN, now, attl, F_CNAME | F_FORWARD | secflag)))
+		      if ((newc = cache_enabled ? cache_insert(name, NULL, C_IN, now, attl, F_CNAME | F_FORWARD | secflag) : NULL))
 			{
 			  newc->addr.cname.target.cache = NULL;
 			  newc->addr.cname.is_name_ptr = 0; 
@@ -832,7 +841,7 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
 #endif
 			}
 		      
-		      newc = cache_insert(name, &addr, C_IN, now, attl, flags | F_FORWARD | secflag);
+		      newc = cache_enabled? cache_insert(name, &addr, C_IN, now, attl, flags | F_FORWARD | secflag) : NULL;
 		      if (newc && cpp)
 			{
 			  next_uid(newc);
@@ -859,7 +868,7 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
 		 pointing at this, inherit its TTL */
 	      if (ttl || cpp)
 		{
-		  newc = cache_insert(name, NULL, C_IN, now, ttl ? ttl : cttl, F_FORWARD | F_NEG | flags | (secure ? F_DNSSECOK : 0));	
+		  newc = cache_enabled ? cache_insert(name, NULL, C_IN, now, ttl ? ttl : cttl, F_FORWARD | F_NEG | flags | (secure ? F_DNSSECOK : 0)) : NULL;	
 		  if (newc && cpp)
 		    {
 		      next_uid(newc);
@@ -1011,8 +1020,11 @@ int check_for_local_domain(char *name, time_t now)
     if (hostname_issubdomain(name, ptr->name))
       return 1;
 
+  // do not check cache, otherwise blocked query will return empty response instead of NXDOMAIN
+  /*
   if (cache_find_non_terminal(name, now))
     return 1;
+  */
 
   return 0;
 }
@@ -1275,8 +1287,9 @@ static int cache_validated(const struct crec *crecp)
 /* return zero if we can't answer from cache, or packet size if we can */
 size_t answer_request(struct dns_header *header, char *limit, size_t qlen,  
 		      struct in_addr local_addr, struct in_addr local_netmask, 
-		      time_t now, int ad_reqd, int do_bit, int have_pseudoheader) 
+		      time_t now, union mysockaddr *peer_addr, int ad_reqd, int do_bit, int have_pseudoheader)
 {
+
   char *name = daemon->namebuff;
   unsigned char *p, *ansp;
   unsigned int qtype, qclass;
@@ -1319,6 +1332,24 @@ size_t answer_request(struct dns_header *header, char *limit, size_t qlen,
   /* now process each question, answers go in RRs after the question */
   p = (unsigned char *)(header+1);
 
+  char mac_str[18];
+  struct label_match_desc *desc = NULL;
+
+  if (peer_addr) {
+       struct in_addr *ipv4_addr = NULL;
+       struct in6_addr *ipv6_addr = NULL;
+       char v4_str[INET_ADDRSTRLEN];
+       char v6_str[INET6_ADDRSTRLEN];
+       memset(v4_str, 0, INET_ADDRSTRLEN);
+       memset(v6_str, 0, INET6_ADDRSTRLEN);
+       char subdomains[MAX_SUB_DOMAINS][MAX_DOMAIN_LEN];
+       size_t subdomain_cnt = 0;
+
+       convert_mac_and_ipv4(peer_addr, now, mac_str, &ipv4_addr, &ipv6_addr, v4_str, v6_str);
+       desc = get_matched_labels(mac_str, ipv4_addr, v4_str, daemon->namebuff, subdomains, &subdomain_cnt);
+   }
+
+
   for (q = ntohs(header->qdcount); q != 0; q--)
     {
       int count = 255; /* catch loops */
@@ -1327,8 +1358,10 @@ size_t answer_request(struct dns_header *header, char *limit, size_t qlen,
       nameoffset = p - (unsigned char *)header;
 
       /* now extract name as .-concatenated string into name */
-      if (!extract_name(header, qlen, &p, name, 1, 4))
+      if (!extract_name(header, qlen, &p, name, 1, 4)) {
+        free_label_match_desc(desc);
 	return 0; /* bad packet */
+	  }
             
       GETSHORT(qtype, p); 
       GETSHORT(qclass, p);
@@ -1338,6 +1371,19 @@ size_t answer_request(struct dns_header *header, char *limit, size_t qlen,
       while (--count != 0 && (crecp = cache_find_by_name(NULL, name, now, F_CNAME)))
 	{
 	  char *cname_target = cache_get_cname_target(crecp);
+
+	  // skip if no match
+	  if ( desc == NULL && crecp->labels != NULL) {
+	    continue;
+	  }
+	  if (desc != NULL && crecp->labels != NULL) {
+	    int match_type = MATCH_ALL;
+	    unsigned int match_len = 0;
+	    int match_policy_id = 0;
+	    if (!per_device_domain_matched(mac_str, NULL, crecp->labels, desc, &match_type, &match_len, &match_policy_id)) {
+	      continue;
+	    }
+	  }
 
 	  /* If the client asked for DNSSEC  don't use cached data. */
 	  if ((crecp->flags & (F_HOSTS | F_DHCP | F_CONFIG)) ||
@@ -1349,18 +1395,21 @@ size_t answer_request(struct dns_header *header, char *limit, size_t qlen,
 	      if (!(crecp->flags & F_DNSSECOK))
 		sec_data = 0;
 
-	      if (!dryrun)
-		{
-		  log_query(crecp->flags, name, NULL, record_source(crecp->uid));
-		  if (add_resource_record(header, limit, &trunc, nameoffset, &ansp, 
-					  crec_ttl(crecp, now), &nameoffset,
-					  T_CNAME, C_IN, "d", cname_target))
+	      if (crecp->flags & F_CNAME && !(crecp->flags == (F_FORWARD | flag) && (header->hb4 & HB4_CD))) {
+               if (!dryrun)
+		  {
+		    log_query(crecp->flags, name, NULL, record_source(crecp->uid));
+		    if (add_resource_record(header, limit, &trunc, nameoffset, &ansp, 
+					    crec_ttl(crecp, now), &nameoffset,
+					    T_CNAME, C_IN, "d", cname_target))
 		    anscount++;
-		}
-
+		  }
+	      }
 	    }
-	  else
+	  else {
+	    free_label_match_desc(desc);
 	    return 0; /* give up if any cached CNAME in chain can't be used for DNSSEC reasons. */
+	  }
 
 	  strcpy(name, cname_target);
 	}
@@ -1722,6 +1771,10 @@ size_t answer_request(struct dns_header *header, char *limit, size_t qlen,
 				(crecp->flags & F_HOSTS) &&
 				!is_same_net(crecp->addr.addr4, local_addr, local_netmask))
 			      continue;
+
+			    // ignore cache from previously forwarded result
+                            if (crecp->flags == (F_FORWARD | flag) && (header->hb4 & HB4_CD))
+                              continue;
 			    
 			    if (!(crecp->flags & (F_HOSTS | F_DHCP)))
 			      auth = 0;
@@ -1908,10 +1961,14 @@ size_t answer_request(struct dns_header *header, char *limit, size_t qlen,
 	    }
 	}
 
-      if (!ans)
+      if (!ans) {
+		free_label_match_desc(desc);
 	return 0; /* failed to answer a question */
+	  }
     }
   
+  free_label_match_desc(desc);
+
   if (dryrun)
     {
       dryrun = 0;

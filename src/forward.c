@@ -15,6 +15,16 @@
 */
 
 #include "dnsmasq.h"
+#include "crypto.h"
+#include <time.h>
+#include <stdbool.h>
+#include <openssl/sha.h>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/buffer.h>
+#include <time.h>
+#include "redis-match.h"
+#include "tre/tre.h"
 
 static struct frec *lookup_frec(unsigned short id, int fd, int family, void *hash);
 static struct frec *lookup_frec_by_sender(unsigned short id,
@@ -24,6 +34,57 @@ static struct frec *lookup_frec_by_query(void *hash, unsigned int flags);
 
 static unsigned short get_id(void);
 static void free_frec(struct frec *f);
+
+static union mysockaddr pending_addr;
+static struct timespec pending_time;
+
+size_t get_subdomains (const char *domain, char out[][MAX_DOMAIN_LEN], size_t out_size)
+{
+  if (!domain)
+    {
+      return 0;
+    }
+
+  size_t domain_len = strlen (domain);
+  if (domain_len == 0 || !out || out_size <= 0)
+    {
+      return 0;
+    }
+
+  size_t dots = 0, cnt = 0;
+  bool is_at_dot = false;
+  int i = 0;
+
+  for (i = (int) domain_len; i >= 0; i--)
+    {
+      is_at_dot = false;
+      if (domain[i] == '.')
+        {
+          dots++;
+          is_at_dot = true;
+        }
+
+      // beware that TLD alone does not count into sub domians
+      if (dots <= 1 || !is_at_dot)
+        {
+          continue;
+        }
+
+      char *dn = out[cnt];
+      memset(dn, 0, MAX_DOMAIN_LEN);
+      strncpy(dn, domain + i + 1, MAX_DOMAIN_LEN - 2);
+
+      if (++cnt >= out_size - 1)
+        {
+          break;
+        }
+    }
+  // ensure the last element is domain itself
+  strncpy(out[cnt], domain, MAX_DOMAIN_LEN - 2);
+  cnt++;
+
+  return cnt;
+}
 
 /* Send a UDP packet with its source address set as "source" 
    unless nowild is true, when we just send it with the kernel default */
@@ -107,117 +168,931 @@ int send_from(int fd, int nowild, char *packet, size_t len,
   
   return 1;
 }
+
+static bool domain_re_match (const char* target, regex_t* regex, const char* expr) {
+  struct timespec start;
+  struct timespec end;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  int rc = tre_regexec(regex, target, 0, NULL, 0);
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  const int cost = (end.tv_sec - start.tv_sec) * 1000000 + (end.tv_nsec - start.tv_nsec) / 1000;
+  if (cost > 5000) {
+    my_syslog(LOG_INFO, "slow re match: %s to %s (%ld us)", target, expr, cost);
+  }
+
+  if (rc == 0) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+static bool subdomain_redis_set_match (char subdomains[][256], size_t subdomain_cnt, const char* setName, unsigned int* match_len) {
+  char d[256];
+  memset(d, '\0', 256);
+  if (subdomain_cnt > 0) {
+    // subdomains are in ascending order, i.e., from shorter suffix to longer suffix, need to find the longest matched suffix
+    for (size_t i = subdomain_cnt - 1; i <= subdomain_cnt - 1; i--) { // unsigned int wrap-around
+      char* subdomain = subdomains[i];
+      int len = strlen(subdomain);
+      // use *. to do suffix match
+      d[0] = '*';
+      d[1] = '.';
+      strncpy(d + 2, subdomain, len);
+      d[len + 2] = '\0';
+      int result = redis_is_target_in_set(d, setName);
+      if (result) {
+        if (match_len)
+          *match_len = len;
+        return true;
+      }
+      if (i == subdomain_cnt - 1) {
+        // last element is always domain itself, additionally do an exact match
+        strncpy(d, subdomain, len);
+        d[len] = '\0';
+        result = redis_is_target_in_set(d, setName);
+        if (result) {
+          if (match_len)
+            *match_len = len;
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+static bool subdomain_hashes_matched (struct server *serv, unsigned int qtype,
+                                      char hash_qdomains[][MAX_DOMAIN_LEN], size_t hash_qdomains_len,
+                                      size_t *match_times, size_t *matched_hash_index)
+{
+  bool matched = false;
+  if (serv->flags & SERV_HASH_DOMAIN &&
+      qtype & (F_IPV4 | F_IPV6))
+    {
+      // hash_qdomains are in ascending order, i.e., from shorter suffix to longer suffix, need to find the longest matched suffix
+      for (size_t i = 0; i < hash_qdomains_len; i++)
+        {
+          (*match_times)++;
+          //my_syslog (LOG_DEBUG, "matching hashed_domain [%s] with hash [%s]", hash_qdomains[i], serv->domain);
+          if ((serv->flags & SERV_REDIS_MATCH) &&
+          redis_is_target_in_set(hash_qdomains[i], serv->domain)) {
+            matched = true;
+            *matched_hash_index = i;
+          } else if (hostname_isequal (hash_qdomains[i], serv->domain)) {
+            matched = true;
+            *matched_hash_index = i;
+          }
+        }
+    }
+  //my_syslog (LOG_DEBUG, "any hash matched? : %c", matched ? 'Y' : 'N');
+  return matched;
+}
+
+static bool subdomain_redis_zset_match (char subdomains[][256], size_t subdomain_cnt, const char* setName, unsigned int* match_len, int* score) {
+  char d[256];
+  memset(d, '\0', 256);
+  if (subdomain_cnt > 0) {
+    // subdomains are in ascending order, i.e., from shorter suffix to longer suffix, need to find the longest matched suffix
+    for (size_t i = subdomain_cnt - 1; i <= subdomain_cnt - 1; i--) { // unsigned int wrap-around
+      char* subdomain = subdomains[i];
+      int len = strlen(subdomain);
+      // use *. to do suffix match
+      d[0] = '*';
+      d[1] = '.';
+      strncpy(d + 2, subdomain, len);
+      d[len + 2] = '\0';
+      int result = redis_is_target_in_zset(d, setName);
+      if (result) {
+        if (score)
+          *score = result;
+        if (match_len)
+          *match_len = len;
+        return true;
+      }
+      if (i == subdomain_cnt - 1) {
+        // last element is always domain itself, additionally do an exact match
+        strncpy(d, subdomain, len);
+        d[len] = '\0';
+        result = redis_is_target_in_zset(d, setName);
+        if (result) {
+          if (score)
+            *score = result;
+          if (match_len)
+            *match_len = len;
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+static bool subdomain_bloom_match (char subdomains[][256], size_t subdomain_cnt, void* filter, unsigned int* match_len) {
+  char d[256];
+  memset(d, '\0', 256);
+  if (subdomain_cnt > 0) {
+    // subdomains are in ascending order, i.e., from shorter suffix to longer suffix, need to find the longest matched suffix
+    for (size_t i = subdomain_cnt - 1; i <= subdomain_cnt - 1; i--) { // unsigned int wrap-around
+      char* subdomain = subdomains[i];
+      int len = strlen(subdomain);
+      // use *. to do suffix match
+      d[0] = '*';
+      d[1] = '.';
+      strncpy(d + 2, subdomain, len);
+      d[len + 2] = '\0';
+      int result = dnsproxy_check(filter, d, strlen(d));
+      if (result) {
+        if (match_len)
+          *match_len = len;
+        return true;
+      }
+      if (i == subdomain_cnt - 1) {
+        // last element is always domain itself, additionally do an exact match
+        strncpy(d, subdomain, len);
+        d[len] = '\0';
+        result = dnsproxy_check(filter, d, strlen(d));
+        if (result) {
+          if (match_len)
+            *match_len = len;
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+void convert_mac_and_ipv4(union mysockaddr *source_addr, time_t now, char *mac_str, struct in_addr **ipv4, struct in6_addr **ipv6, char* v4_str, char* v6_str) {
+  int maclen;
+  unsigned char mac[DHCP_CHADDR_MAX];
+  maclen = find_mac(source_addr, mac, 1, now); // use lazy find, this will not hit kernel lookup each time addr is not found in internal arp cache. Internal cache is refreshed once every 90 seconds
+  if (maclen == 0) {
+    memcpy(mac_str, "FF:FF:FF:FF:FF:FF", 18); // cannot find mac address, this will only match global mac address identifier
+  } else {
+    print_mac(mac_str, mac, maclen);
+  }
+
+  if (source_addr != NULL && source_addr->sa.sa_family == AF_INET) {
+    *ipv4 = &source_addr->in.sin_addr;
+    if (v4_str)
+      inet_ntop(AF_INET, *ipv4, v4_str, INET_ADDRSTRLEN);
+  }
+  if (source_addr != NULL && source_addr->sa.sa_family == AF_INET6) {
+    *ipv6 = &source_addr->in6.sin6_addr;
+    if (v6_str)
+      inet_ntop(AF_INET6, *ipv6, v6_str, INET6_ADDRSTRLEN);
+  }
+}
+
+static bool match_ip_address(struct in_addr *label_address, struct in_addr *match_address, int mask) {
+  in_addr_t labelIP = ntohl(label_address->s_addr);
+  in_addr_t matchIP = ntohl(match_address->s_addr);
+  if ((labelIP & ~(0xFFFFFFFFUL >> mask)) == (matchIP & ~(0xFFFFFFFFUL >> mask))) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+static bool match_ip_address_in_redis(struct ip_address_label *label_address, struct in_addr *match_address, char* v4_str) {
+  if (!label_address || !match_address)
+    return false;
+  if (label_address->use_redis == 1) {
+    return redis_is_target_in_set(v4_str, label_address->ip_str);
+  } else {
+    return match_ip_address(&label_address->ip_address, match_address, label_address->mask);
+  }
+}
+
+struct label_match_desc* get_matched_labels(char *mac_str, struct in_addr *ipv4, char *v4_str, char *qdomain, char subdomains[][MAX_DOMAIN_LEN], size_t *subdomain_cnt) {
+  struct label_match_desc *result = NULL;
+  unsigned int namelen = strlen(qdomain);
+  for (struct mac_address_label *p = daemon->mac_addr_labels; p != NULL; p = p->next) { // mac-address-tag
+    if (p->macAddress && (
+      strncasecmp(p->macAddress, mac_str, 18) == 0 || 
+      strncasecmp(p->macAddress, "FF:FF:FF:FF:FF:FF", 18) == 0 || 
+      strncasecmp(p->macAddress, "00:00:00:00:00:00", 18) == 0)) { // FF:FF:FF:FF:FF:FF matches all globally, 00:00:00:00:00:00 matches all in network, this is just for differentiating effective scope
+      unsigned int matchlen = 0;
+      if (p->domain != NULL) {
+        // need to match qdomain
+        if (p->use_redis) {
+          if (*subdomain_cnt == 0)
+            *subdomain_cnt = get_subdomains(qdomain, subdomains, MAX_SUB_DOMAINS);
+          if (!subdomain_redis_set_match(subdomains, *subdomain_cnt, p->domain, &matchlen))
+            continue;
+        } else {
+          unsigned int domainlen = strlen(p->domain);
+          char *matchstart = qdomain + namelen - domainlen;
+          if (!(namelen >= domainlen && hostname_isequal(matchstart, p->domain) && (domainlen == 0 || namelen == domainlen || *(matchstart - 1) == '.')))
+            continue;
+          matchlen = domainlen;
+        }
+      }
+      for (struct label_t *l = p->labels; l != NULL; l = l->next) {
+        struct label_match_desc *match_desc = whine_malloc(sizeof(struct label_match_desc));
+        memset(match_desc, 0, sizeof(struct label_match_desc));
+        match_desc->label = l;
+        match_desc->match_len = matchlen;
+        if (strncasecmp(p->macAddress, "FF:FF:FF:FF:FF:FF", 18) == 0) {
+          match_desc->match_type = MATCH_ALL;
+        }
+        if (strncasecmp(p->macAddress, "00:00:00:00:00:00", 18) == 0) {
+          match_desc->match_type = MATCH_NET;
+        }
+        if (strncasecmp(p->macAddress, "FF:FF:FF:FF:FF:FF", 18) != 0 && strncasecmp(p->macAddress, mac_str, 18) == 0) {
+          match_desc->match_type = MATCH_MAC;
+        }
+        match_desc->policy_id = p->policy_id;
+        match_desc->next = result;
+        result = match_desc;
+      }
+    }
+  }
+
+  for (struct mac_address_label *p = daemon->mac_addr_groups; p != NULL; p = p->next) { // mac-address-group
+    if (p->macAddress && (
+      strncasecmp(p->macAddress, mac_str, 18) == 0 || 
+      strncasecmp(p->macAddress, "FF:FF:FF:FF:FF:FF", 18) == 0 || 
+      strncasecmp(p->macAddress, "00:00:00:00:00:00", 18) == 0)) {
+      for (struct label_t *g = p->labels; g != NULL; g = g->next) {
+        for (struct group_label *gl = daemon->group_labels; gl != NULL; gl = gl->next) { // group-tag
+          if (strcmp(g->name, gl->name) == 0) {
+            unsigned int matchlen = 0;
+            if (gl->domain != NULL) {
+              // need to match qdomain
+              if (gl->use_redis) {
+                if (*subdomain_cnt == 0)
+                  *subdomain_cnt = get_subdomains(qdomain, subdomains, MAX_SUB_DOMAINS);
+                if (!subdomain_redis_set_match(subdomains, *subdomain_cnt, gl->domain, &matchlen))
+                  continue;
+              } else {
+                unsigned int domainlen = strlen(gl->domain);
+                char *matchstart = qdomain + namelen - domainlen;
+                if (!(namelen >= domainlen && hostname_isequal(matchstart, gl->domain) && (domainlen == 0 || namelen == domainlen || *(matchstart - 1) == '.')))
+                  continue;
+                matchlen = domainlen;
+              }
+            }
+            for (struct label_t *l = gl->labels; l != NULL; l = l->next) {
+              struct label_match_desc *match_desc = whine_malloc(sizeof(struct label_match_desc));
+              memset(match_desc, 0, sizeof(struct label_match_desc));
+              match_desc->label = l;
+              match_desc->match_len = matchlen;
+              if (strncasecmp(p->macAddress, "FF:FF:FF:FF:FF:FF", 18) == 0) {
+                match_desc->match_type = MATCH_ALL;
+              }
+              if (strncasecmp(p->macAddress, "00:00:00:00:00:00", 18) == 0) {
+                match_desc->match_type = MATCH_NET_GROUP;
+              }
+              if (strncasecmp(p->macAddress, "FF:FF:FF:FF:FF:FF", 18) != 0 && strncasecmp(p->macAddress, mac_str, 18) == 0) {
+                match_desc->match_type = MATCH_MAC_GROUP;
+              }
+              match_desc->policy_id = gl->policy_id;
+              match_desc->next = result;
+              result = match_desc;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (struct ip_address_label *p = daemon->src_addr_groups; p != NULL; p = p->next) { // src-address-group
+
+    if (match_ip_address_in_redis(p, ipv4, v4_str)) {
+      for (struct label_t *g = p->labels; g != NULL; g = g->next) {
+        for (struct group_label *gl = daemon->group_labels; gl != NULL; gl = gl->next) { // group-tag
+          if (strcmp(g->name, gl->name) == 0) {
+            unsigned int matchlen = 0;
+            if (gl->domain != NULL) {
+              // need to match qdomain
+              if (gl->use_redis) {
+                if (*subdomain_cnt == 0)
+                  *subdomain_cnt = get_subdomains(qdomain, subdomains, MAX_SUB_DOMAINS);
+                if (!subdomain_redis_set_match(subdomains, *subdomain_cnt, gl->domain, &matchlen))
+                  continue;
+              } else {
+                unsigned int domainlen = strlen(gl->domain);
+                char *matchstart = qdomain + namelen - domainlen;
+                if (!(namelen >= domainlen && hostname_isequal(matchstart, gl->domain) && (domainlen == 0 || namelen == domainlen || *(matchstart - 1) == '.')))
+                  continue;
+                matchlen = domainlen;
+              }
+            }
+            for (struct label_t *l = gl->labels; l != NULL; l = l->next) {
+              struct label_match_desc *match_desc = whine_malloc(sizeof(struct label_match_desc));
+              memset(match_desc, 0, sizeof(struct label_match_desc));
+              match_desc->label = l;
+              match_desc->match_len = matchlen;
+              match_desc->match_type = MATCH_MAC;
+              match_desc->policy_id = gl->policy_id;
+              match_desc->next = result;
+              result = match_desc;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+bool per_device_domain_matched (char* mac, struct mac_address_label *source_mac_addrs, struct label_t *labels, struct label_match_desc *label_match_descs, int *match_type, unsigned int *match_len, int *policy_id) {
+  if (source_mac_addrs == NULL && labels == NULL) { // always match if neither source mac address nor labels is set
+    *match_type = MATCH_ALL;
+    return true;
+  }
+
+  // match source mac addresses
+  for (struct mac_address_label *p = source_mac_addrs; p != NULL; p = p->next) {
+    char* mac_addr = p->macAddress;
+    if(strncasecmp(mac_addr, mac, 18) == 0) {
+      *match_type = MATCH_MAC;
+      return true;
+    }
+  }
+
+  if (labels != NULL) {
+    int aggr_mac_matched = 0;
+    int aggr_mac_group_matched = 0;
+    int aggr_network_matched = 0;
+    int aggr_network_group_matched = 0;
+    int aggr_global_matched = 0;
+    unsigned int aggr_mac_match_len = 0;
+    unsigned int aggr_mac_group_match_len = 0;
+    unsigned int aggr_network_match_len = 0;
+    unsigned int aggr_network_group_match_len = 0;
+    unsigned int aggr_global_match_len = 0;
+    int pid_aggr_mac_matched = 0;
+    int pid_aggr_mac_group_matched = 0;
+    int pid_aggr_network_matched = 0;
+    int pid_aggr_network_group_matched = 0;
+    int pid_aggr_global_matched = 0;
+    bool all_matched = true;
+    for (struct label_t *l1 = labels; l1 != NULL; l1 = l1->next) {
+      int mac_matched = 0; // 0 means no positive match, nor negative match
+      int mac_group_matched = 0;
+      int network_matched = 0;
+      int network_group_matched = 0;
+      int global_matched = 0;
+      unsigned int mac_match_len = 0;
+      unsigned int mac_group_match_len = 0;
+      unsigned int network_match_len = 0;
+      unsigned int network_group_match_len = 0;
+      unsigned int global_match_len = 0;
+      int pid_mac_matched = 0;
+      int pid_mac_group_matched = 0;
+      int pid_network_matched = 0;
+      int pid_network_group_matched = 0;
+      int pid_global_matched = 0;
+      bool matched = false;
+      if (l1->negation == 1)
+        matched = true;
+      for (struct label_match_desc *desc = label_match_descs; desc != NULL; desc = desc->next) {
+        struct label_t *l2 = desc->label;
+        if (strcmp(l1->name, l2->name) == 0) {
+          if (desc->match_type == MATCH_ALL) {
+            if (desc->match_len > global_match_len || (desc->match_len == global_match_len && (l2->negation == 1 || global_matched == 0))) {
+              global_matched = l1->negation == l2->negation ? 1 : -1;
+              global_match_len = desc->match_len;
+              pid_global_matched = desc->policy_id;
+            }
+          }
+          if (desc->match_type == MATCH_NET_GROUP) {
+            if (desc->match_len > network_group_match_len || (desc->match_len == network_group_match_len && (l2->negation == 1 || network_group_matched == 0))) {
+              network_group_matched = l1->negation == l2->negation ? 1 : -1;
+              network_group_match_len = desc->match_len;
+              pid_network_group_matched = desc->policy_id;
+            }
+          }
+          if (desc->match_type == MATCH_NET) {
+            if (desc->match_len > network_match_len || (desc->match_len == network_match_len && (l2->negation == 1 || network_matched == 0))) {
+              network_matched = l1->negation == l2->negation ? 1 : -1;
+              network_match_len = desc->match_len;
+              pid_network_matched = desc->policy_id;
+            }
+          }
+          if (desc->match_type == MATCH_MAC_GROUP) {
+            if (desc->match_len > mac_group_match_len || (desc->match_len == mac_group_match_len && (l2->negation == 1 || mac_group_matched == 0))) {
+              mac_group_matched = l1->negation == l2->negation ? 1 : -1;
+              mac_group_match_len = desc->match_len;
+              pid_mac_group_matched = desc->policy_id;
+            }
+          }
+          if (desc->match_type == MATCH_MAC) {
+            if (desc->match_len > mac_match_len || (desc->match_len == mac_match_len && (l2->negation == 1 || mac_matched == 0))) {
+              mac_matched = l1->negation == l2->negation ? 1 : -1;
+              mac_match_len = desc->match_len;
+              pid_mac_matched = desc->policy_id;
+            }
+          }
+        }
+      }
+      if (global_matched != 0) {
+        if (aggr_global_matched != -1) {
+          if (l1->match_only == 0 || global_matched == -1) { // if match_only is set, it will not change the match type result, so positive match will not be recorded
+            aggr_global_matched = global_matched;
+            aggr_global_match_len = global_match_len;
+            pid_aggr_global_matched = pid_global_matched;
+          }
+        }
+        matched = global_matched == 1;
+      }
+      if (network_group_matched != 0) {
+        if (aggr_network_group_matched != -1) {
+          if (l1->match_only == 0 || network_group_matched == -1) {
+            aggr_network_group_matched = network_group_matched;
+            aggr_network_group_match_len = network_group_match_len;
+            pid_aggr_network_group_matched = pid_network_group_matched;
+          }
+        }
+        matched = network_group_matched == 1;
+      }
+      if (network_matched != 0) {
+        if (aggr_network_matched != -1) {
+          if (l1->match_only == 0 || network_matched == -1) {
+            aggr_network_matched = network_matched;
+            aggr_network_match_len = network_match_len;
+            pid_aggr_network_matched = pid_network_matched;
+          }
+        }
+        matched = network_matched == 1;
+      }
+      if (mac_group_matched != 0) {
+        if (aggr_mac_group_matched != -1) {
+          if (l1->match_only == 0 || mac_group_matched == -1) {
+            aggr_mac_group_matched = mac_group_matched;
+            aggr_mac_group_match_len = mac_group_match_len;
+            pid_aggr_mac_group_matched = pid_mac_group_matched;
+          }
+        }
+        matched = mac_group_matched == 1;
+      }
+      if (mac_matched != 0) {
+        if (aggr_mac_matched != -1) {
+          if (l1->match_only == 0 || mac_matched == -1) {
+            aggr_mac_matched = mac_matched;
+            aggr_mac_match_len = mac_match_len;
+            pid_aggr_mac_matched = pid_mac_matched;
+          }
+        }
+        matched = mac_matched == 1;
+      }
+      if (!matched) {
+        // not matched means a positive match is not matched or a negative match is matched
+        all_matched = false;
+        break;
+      }
+    }
+
+    if (all_matched) {
+      // all_matched means all positive matches are matched and no negative match is matched in labels
+      if (aggr_mac_matched != 0) {
+        *match_type = MATCH_MAC;
+        *policy_id = pid_aggr_mac_matched;
+        *match_len = aggr_mac_match_len;
+        return aggr_mac_matched == 1;
+      }
+      if (aggr_mac_group_matched != 0) {
+        *match_type = MATCH_MAC_GROUP;
+        *policy_id = pid_aggr_mac_group_matched;
+        *match_len = aggr_mac_group_match_len;
+        return aggr_mac_group_matched == 1;
+      }
+      if (aggr_network_matched != 0) {
+        *match_type = MATCH_NET;
+        *policy_id = pid_aggr_network_matched;
+        *match_len = aggr_network_match_len;
+        return aggr_network_matched == 1;
+      }
+      if (aggr_network_group_matched != 0) {
+        *match_type = MATCH_NET_GROUP;
+        *policy_id = pid_aggr_network_group_matched;
+        *match_len = aggr_network_group_match_len;
+        return aggr_network_group_matched == 1;
+      }
+      if (aggr_global_matched != 0) {
+        *match_type = MATCH_ALL;
+        *policy_id = pid_aggr_global_matched;
+        *match_len = aggr_global_match_len;
+        return aggr_global_matched == 1;
+      }
+    }
+  }
+
+  *match_type = 0;
+  return false;
+}
+
+void free_label_match_desc(struct label_match_desc* desc) {
+  while (desc != NULL) {
+    struct label_match_desc* next = desc->next;
+    free(desc);
+    desc = next;
+  }
+}
+
+static bool bloom_match_target_with_suffix(void* b, char subdomains[][MAX_DOMAIN_LEN], size_t subdomain_cnt, unsigned int* match_len) {
+  bool matched = false;
+  if (subdomain_cnt > 0) {
+    for (size_t i = 0; i < subdomain_cnt; i++) {
+      char* subdomain = subdomains[i];
+      int len = strlen(subdomain);
+      int result = dnsproxy_check(b, subdomain, len);
+      if (result == 1) {
+        if (match_len)
+          *match_len = len;
+        matched = true;
+      }
+    }
+  }
+  return matched;
+}
           
 static unsigned int search_servers(time_t now, union all_addr **addrpp, unsigned int qtype,
-				   char *qdomain, int *type, char **domain, int *norebind)
+				   char *qdomain, int *type, char **domain, int *norebind, union mysockaddr *source_addr, struct dns_header *header, struct server **selected_server, unsigned int *mark)
 			      
 {
   /* If the query ends in the domain in one of our servers, set
      domain to point to that name. We find the largest match to allow both
      domain.org and sub.domain.org to exist. */
   
+  clock_t start_t, end_t;
+  start_t = clock();
+
   unsigned int namelen = strlen(qdomain);
-  unsigned int matchlen = 0;
   struct server *serv;
   unsigned int flags = 0;
   static union all_addr zero;
+  struct mark_label *ml;
   
-  for (serv = daemon->servers; serv; serv=serv->next)
-    if (qtype == F_DNSSECOK && !(serv->flags & SERV_DO_DNSSEC))
-      continue;
-    /* domain matches take priority over NODOTS matches */
-    else if ((serv->flags & SERV_FOR_NODOTS) && *type != SERV_HAS_DOMAIN && !strchr(qdomain, '.') && namelen != 0)
-      {
-	unsigned int sflag = serv->addr.sa.sa_family == AF_INET ? F_IPV4 : F_IPV6; 
-	*type = SERV_FOR_NODOTS;
-	if ((serv->flags & SERV_NO_REBIND) && norebind)
-	  *norebind = 1;
-	else if (serv->flags & SERV_NO_ADDR)
-	  flags = F_NXDOMAIN;
-	else if (serv->flags & SERV_LITERAL_ADDRESS)
-	  { 
-	    /* literal address = '#' -> return all-zero address for IPv4 and IPv6 */
-	    if ((serv->flags & SERV_USE_RESOLV) && (qtype & (F_IPV6 | F_IPV4)))
-	      {
-		memset(&zero, 0, sizeof(zero));
-		flags = qtype;
-		*addrpp = &zero;
-	      }
-	    else if (sflag & qtype)
-	      {
-		flags = sflag;
-		if (serv->addr.sa.sa_family == AF_INET) 
-		  *addrpp = (union all_addr *)&serv->addr.in.sin_addr;
-		else
-		  *addrpp = (union all_addr *)&serv->addr.in6.sin6_addr;
-	      }
-	    else if (!flags || (flags & F_NXDOMAIN))
-	      flags = F_NOERR;
-	  } 
+  size_t match_times = 0;
+
+  // cache for qdomain hash
+  char hash_qdomains[MAX_SUB_DOMAINS][MAX_DOMAIN_LEN];
+  char subdomains[MAX_SUB_DOMAINS][MAX_DOMAIN_LEN];
+  bool domain_hashed = false;
+  size_t subdomain_cnt = 0;
+  int flag_match_type = MATCH_ALL;
+  int addr_match_type = MATCH_ALL;
+  int server_match_type = MATCH_ALL;
+  int mark_match_type = MATCH_ALL;
+  unsigned int flag_match_len = 0;
+  unsigned int addr_match_len = 0;
+  unsigned int server_match_len = 0;
+  unsigned int mark_match_len = 0;
+  bool domain_allowed = false;
+  unsigned int addr_match_prio = 0;
+  unsigned int flag_match_prio = 0;
+  unsigned int server_match_prio = 0;
+  int flag_match_policy_id = 0;
+  struct label_t *block_match_label = NULL;
+
+  struct server *blackhole_server = NULL;
+
+  char mac_str[18];
+  struct in_addr *ipv4_addr = NULL;
+  struct in6_addr *ipv6_addr = NULL;
+  char v4_str[INET_ADDRSTRLEN];
+  char v6_str[INET6_ADDRSTRLEN];
+  memset(v4_str, 0, INET_ADDRSTRLEN);
+  memset(v6_str, 0, INET6_ADDRSTRLEN);
+  
+  convert_mac_and_ipv4(source_addr, now, mac_str, &ipv4_addr, &ipv6_addr, v4_str, v6_str);
+
+  struct label_match_desc* desc = get_matched_labels(mac_str, ipv4_addr, v4_str, qdomain, subdomains, &subdomain_cnt);
+
+  for (ml = daemon->mark_labels; ml; ml = ml->next) {
+    int match_type = MATCH_ALL;
+    int match_policy_id = 0;
+    unsigned int match_len = 0;
+    if (source_addr != NULL) {
+      bool matched = per_device_domain_matched(mac_str, NULL, ml->labels, desc, &match_type, &match_len, &match_policy_id);
+      if (!matched)
+        continue;
+    }
+    if (match_type < mark_match_type || (match_type == mark_match_type && match_len > mark_match_len)) {
+      mark_match_type = match_type;
+      mark_match_len = match_len;
+      *mark = ml->mark;
+    }
+  }
+
+  for (serv = daemon->servers; serv; serv = serv->next)
+    {
+      if (qtype == F_DNSSECOK && !(serv->flags & SERV_DO_DNSSEC))
+        continue;
+      int match_type = MATCH_ALL;
+      int match_policy_id = 0;
+      unsigned int match_len = 0;
+      if (source_addr != NULL) {
+        bool matched = per_device_domain_matched(mac_str, serv->source_mac_addrs, serv->labels, desc, &match_type, &match_len, &match_policy_id);
+        if (!matched)
+          // no need to proceed if this server/address entry is not matched
+          continue;
       }
-    else if (serv->flags & SERV_HAS_DOMAIN)
-      {
-	unsigned int domainlen = strlen(serv->domain);
-	char *matchstart = qdomain + namelen - domainlen;
-	if (namelen >= domainlen &&
-	    hostname_isequal(matchstart, serv->domain) &&
-	    (domainlen == 0 || namelen == domainlen || *(matchstart-1) == '.' ))
-	  {
-	    if ((serv->flags & SERV_NO_REBIND) && norebind)	
-	      *norebind = 1;
-	    else
-	      {
-		unsigned int sflag = serv->addr.sa.sa_family == AF_INET ? F_IPV4 : F_IPV6;
-		/* implement priority rules for --address and --server for same domain.
-		   --address wins if the address is for the correct AF
-		   --server wins otherwise. */
-		if (domainlen != 0 && domainlen == matchlen)
-		  {
-		    if ((serv->flags & SERV_LITERAL_ADDRESS))
-		      {
-			if (!(sflag & qtype) && flags == 0)
-			  continue;
+      /* domain matches take priority over NODOTS matches */
+      if ((serv->flags & SERV_FOR_NODOTS) && *type != SERV_HAS_DOMAIN && !strchr (qdomain, '.') && namelen != 0)
+        {
+          unsigned int sflag = serv->addr.sa.sa_family == AF_INET ? F_IPV4 : F_IPV6;
+          *type = SERV_FOR_NODOTS;
+          *selected_server = serv;
+          if (serv->flags & SERV_NO_ADDR) {
+            flags = F_NXDOMAIN;
+            block_match_label = serv->labels;
+          }
+          else if (serv->flags & SERV_LITERAL_ADDRESS)
+            {
+              if (sflag & qtype)
+                {
+                  flags = sflag;
+                  if (serv->addr.sa.sa_family == AF_INET)
+                    *addrpp = (union all_addr *) &serv->addr.in.sin_addr;
+#ifdef HAVE_IPV6
+                  else
+                    *addrpp = (union all_addr *) &serv->addr.in6.sin6_addr;
+#endif
+                }
+              else if (!flags || (flags & F_NXDOMAIN))
+                flags = F_NOERR;
+            }
+        }
+      else if (serv->flags & SERV_HAS_DOMAIN)
+        {
+          bool matched = false;
+          unsigned int match_len = 0;
+
+          if (serv->flags & (SERV_REDIS_MATCH | SERV_HASH_DOMAIN | SERV_BF_MATCH | SERV_REDIS_ZSET)) {
+            if (subdomain_cnt == 0)
+              subdomain_cnt = get_subdomains (qdomain, subdomains, MAX_SUB_DOMAINS);
+          }
+
+          if (serv->flags & SERV_REDIS_MATCH && !(serv->flags & SERV_HASH_DOMAIN)) {
+            matched = subdomain_redis_set_match(subdomains, subdomain_cnt, serv->domain, &match_len);
+          }
+          if (serv->flags & SERV_REDIS_ZSET) {
+            matched = subdomain_redis_zset_match(subdomains, subdomain_cnt, serv->domain, &match_len, &match_policy_id);
+          }
+
+          if (serv->flags & SERV_RE_MATCH) {
+            if (domain_re_match(qdomain, &serv->regex, serv->domain)) {
+              matched = true;
+              match_len = strlen(qdomain);
+            }
+          }
+
+          if ((serv->flags & SERV_BF_MATCH) && serv->bf && serv->fallthrough_set) {
+            // match bloom filter and not in fallthrough set
+            matched = subdomain_bloom_match(subdomains, subdomain_cnt, serv->bf, &match_len) && !subdomain_redis_zset_match(subdomains, subdomain_cnt, serv->fallthrough_set, NULL, NULL);
+          }
+
+          if (serv->flags & SERV_HASH_DOMAIN &&
+              qtype & (F_IPV4 | F_IPV6) &&
+              !domain_hashed)
+            {
+              if (subdomain_cnt > 0)
+                {
+                  for (size_t i = 0; i < subdomain_cnt; i++)
+                    {
+                      if (option_bool(OPT_EXTRALOG))
+                        my_syslog (LOG_INFO, "[%d] converting domain %s to hash", subdomain_cnt, subdomains[i]);
+
+                      // generate base64 of sha256 hash of the subdomain
+                      char subdomain[MAX_DOMAIN_LEN];
+                      memset(subdomain, '\0', MAX_DOMAIN_LEN);
+                      strncpy(subdomain, subdomains[i], MAX_DOMAIN_LEN - 2);
+                      strcat(subdomain, "/"); 
+                      unsigned char *sha256_input = (unsigned char *) subdomain;
+                      unsigned char sha256_output[SHA256_DIGEST_LENGTH];
+                      size_t input_len = strlen (subdomain);
+                      SHA256 (sha256_input, input_len, sha256_output);
+                      int ret = b64_encode (sha256_output, SHA256_DIGEST_LENGTH, hash_qdomains[i], MAX_DOMAIN_LEN - 1);
+                      hash_qdomains[i][ret] = '\0';
+
+                      if (option_bool(OPT_EXTRALOG))
+                        my_syslog (LOG_INFO, "Converted hash: %s", hash_qdomains[i]);
+                      domain_hashed = true;
+                    }
+                }
+              else
+                {
+                  if (option_bool(OPT_EXTRALOG))
+                    my_syslog (LOG_INFO, "Unsupported domain %s for hash", qdomain);
+                  domain_hashed = false;
+                }
+            }
+	  // this is usually caused by illegal config entry, e.g., address=/http://www.letv.com/$av_block, this will create 3 serv entries with empty domain, refer to option.c for more detail
+          if (!serv->domain)
+            continue;
+          unsigned int domainlen = strlen (serv->domain);
+
+          // domainlen: length of domain in filter list
+          // qdomain: domain to be searched
+          // namelen: the length of qdomain
+          // matched_hash_index: if hash matching is matched and if so, this is the index of the matched hash in the hash list
+          size_t matched_hash_index = 0;
+
+          char *matchstart = qdomain + namelen - domainlen;
+          if ((namelen >= domainlen &&
+               hostname_isequal (matchstart, serv->domain) &&
+               (domainlen == 0 || namelen == domainlen || *(matchstart - 1) == '.')) ||
+               matched ||
+               (domain_hashed &&
+               subdomain_hashes_matched (serv, qtype, hash_qdomains, subdomain_cnt, &match_times, &matched_hash_index)))
+            {
+              if ((serv->flags & SERV_NO_REBIND) && norebind)
+                *norebind = 1;
+              else
+                {
+                  unsigned int sflag = serv->addr.sa.sa_family == AF_INET ? F_IPV4 : F_IPV6;
+                  /* implement priority rules for --address and --server for same domain.
+		     --address wins if the address is for the correct AF
+                     --server wins otherwise. */
+                  /*
+                     implement priority rules for NXDOMAIN, --server and --address on the same match level and same domain
+                     --server(USE_RESOLV) > NXDOMAIN > --address > --server(~USE_RESOLV)
+                  */
+
+                  if ((serv->flags & SERV_HASH_DOMAIN) &&
+                    matched_hash_index != 0 &&
+                    matched_hash_index < MAX_SUB_DOMAINS) {
+                    // use the len of matched subdomain as match_len, dnsmasq will use the longest match as the final match
+                    match_len = strlen(subdomains[matched_hash_index]);
+                    // my_syslog (LOG_INFO, "Matched len: %s, %s, %d", qdomain, subdomains[matched_hash_index], strlen(subdomains[matched_hash_index]));
+                  }
+
+                  if (match_len != 0)
+                    domainlen = match_len;
+
+                  if ((serv->flags & (SERV_NO_ADDR | SERV_USE_RESOLV | SERV_LITERAL_ADDRESS)) && !(serv->flags & SERV_BF_MATCH)) {
+                    if (serv->flags & SERV_LITERAL_ADDRESS && !(serv->flags & SERV_NO_ADDR)) {
+                      // real literal address, change addrpp and IPV4/IPV6 flag accordingly
+                      if (serv->prio > addr_match_prio 
+                            || (serv->prio == addr_match_prio && (match_type < addr_match_type || (match_type == addr_match_type && (domainlen > addr_match_len || domainlen == addr_match_len && (sflag & qtype)))))) {
+                        addr_match_prio = serv->prio;
+                        addr_match_len = domainlen;
+                        addr_match_type = match_type;
+                        if (sflag & qtype) {
+                          flags &= ~F_NOERR;
+                          flags |= sflag;
+                          block_match_label = serv->labels;
+                          if (serv->addr.sa.sa_family == AF_INET)
+                            *addrpp = (union all_addr *)&serv->addr.in.sin_addr;
+#ifdef HAVE_IPV6
+                          else
+                            *addrpp = (union all_addr *)&serv->addr.in6.sin6_addr;
+#endif
+                        } else {
+                          if (!flags && (qtype & (F_IPV4 | F_IPV6)))
+                            flags = F_NOERR;
+                        }
 		      }
-		    else
-		      {
-			if (flags & (F_IPV4 | F_IPV6))
-			  continue;
-		      }
-		  }
-		
-		if (domainlen >= matchlen)
-		  {
-		    *type = serv->flags & (SERV_HAS_DOMAIN | SERV_USE_RESOLV | SERV_NO_REBIND | SERV_DO_DNSSEC);
-		    *domain = serv->domain;
-		    matchlen = domainlen;
-		    if (serv->flags & SERV_NO_ADDR)
-		      flags = F_NXDOMAIN;
-		    else if (serv->flags & SERV_LITERAL_ADDRESS)
-		      {
-			 /* literal address = '#' -> return all-zero address for IPv4 and IPv6 */
-			if ((serv->flags & SERV_USE_RESOLV) && (qtype & (F_IPV6 | F_IPV4)))
-			  {			    
-			    memset(&zero, 0, sizeof(zero));
-			    flags = qtype;
-			    *addrpp = &zero;
-			  }
-			else if (sflag & qtype)
-			  {
-			    flags = sflag;
-			    if (serv->addr.sa.sa_family == AF_INET) 
-			      *addrpp = (union all_addr *)&serv->addr.in.sin_addr;
-			    else
-			      *addrpp = (union all_addr *)&serv->addr.in6.sin6_addr;
-			  }
-			else if (!flags || (flags & F_NXDOMAIN))
-			  flags = F_NOERR;
-		      }
-		    else
-		      flags = 0;
-		  } 
-	      }
-	  }
-      }
+		    }
+                    if (serv->flags & SERV_NO_ADDR || serv->flags & SERV_USE_RESOLV) {
+                      // block or allow rule entry
+                      if (serv->prio > flag_match_prio 
+                            || (serv->prio == flag_match_prio && (match_type < flag_match_type || (match_type == flag_match_type && !domain_allowed)))) {
+                        flag_match_prio = serv->prio;
+                        flag_match_len = domainlen;
+                        flag_match_type = match_type;
+                        flag_match_policy_id = match_policy_id;
+                        if (serv->flags & SERV_NO_ADDR) {
+                          domain_allowed = false;
+                          flags |= F_NXDOMAIN;
+                          block_match_label = serv->labels;
+                        }
+                        if (serv->flags & SERV_USE_RESOLV) {
+                          domain_allowed = true;
+                          flags &= ~F_NXDOMAIN;
+                          blackhole_server = NULL;
+                        }
+                      }
+                    }
+                  } else {
+                    if (serv->flags & SERV_BF_MATCH) {
+                      // server-bf option
+                      bool allowed = false;
+                      bool blocked = false;
+                      if (serv->allow_set)
+                        allowed = subdomain_redis_zset_match(subdomains, subdomain_cnt, serv->allow_set, &match_len, NULL);
+                      if (allowed) {
+                        domainlen = match_len;
+                      } else {
+                        if (serv->block_set)
+                          blocked = subdomain_redis_zset_match(subdomains, subdomain_cnt, serv->block_set, &match_len, NULL);
+
+                        if (blocked)
+                          domainlen = match_len;
+                      }
+                      if (allowed || blocked || serv->flags & SERV_NO_ADDR || serv->flags & SERV_USE_RESOLV) {
+                        if (serv->prio > flag_match_prio
+                          || (serv->prio == flag_match_prio && (match_type < flag_match_type || (match_type == flag_match_type && !domain_allowed)))) {
+                          flag_match_prio = serv->prio;
+                          flag_match_len = domainlen;
+                          flag_match_type = match_type;
+                          flag_match_policy_id = match_policy_id;
+                          if (blocked || (!allowed && (serv->flags & SERV_NO_ADDR))) {
+                            domain_allowed = false;
+                            flags |= F_NXDOMAIN;
+                            block_match_label = serv->labels;
+                          }
+                          if (allowed || (!blocked && (serv->flags & SERV_USE_RESOLV))) {
+                            domain_allowed = true;
+                            flags &= ~F_NXDOMAIN;
+                            blackhole_server = NULL;
+                          }
+                        }
+                      } else {
+                        if (serv->prio > flag_match_prio 
+                          || (serv->prio == flag_match_prio && (match_type < flag_match_type || (match_type == flag_match_type && domainlen > flag_match_len)))) {
+                          flag_match_prio = serv->prio;
+                          flag_match_type = match_type;
+                          flag_match_len = domainlen;
+                          // a special handling for active protect strict mode bf rule,
+                          // because another high priority block rule will be created for each matched domains in active protect strict mode
+                          // if this condition is not checked, it will always trigger blackhole logic because priority of bf rule is higher than block rule (uhigh > high)
+                          if (serv->prio != PRIO_UHIGH) {
+                            // query domain matching bf will eventually be added to block or passthrough set of this bf rule after confirmation
+                            flag_match_policy_id = match_policy_id;
+                            domain_allowed = true;
+                            flags &= ~F_NXDOMAIN;
+                          }
+                          blackhole_server = serv;
+                        }
+                      }
+                    } else {
+                      // a normal --server directive with domain
+                      if (serv->prio > server_match_prio 
+                        || (serv->prio == server_match_prio && (match_type < server_match_type || (match_type == server_match_type && domainlen > server_match_len)))) {
+                        server_match_prio = serv->prio;
+                        server_match_type = match_type;
+                        server_match_len = domainlen;
+                        *selected_server = serv;
+                        *type = serv->flags & (SERV_HAS_DOMAIN | SERV_USE_RESOLV | SERV_NO_REBIND | SERV_DO_DNSSEC);
+                        *domain = serv->domain;
+                      }
+                    } 
+                  }
+                }
+            }
+        } // else if (serv->flags & SERV_HAS_DOMAIN)
+        else {
+            if (serv->flags & (SERV_NO_ADDR | SERV_USE_RESOLV)) {
+                if (serv->prio > flag_match_prio 
+                  || (serv->prio == flag_match_prio && (match_type < flag_match_type || (match_type == flag_match_type && !domain_allowed)))) {
+                    flag_match_prio = serv->prio;
+                    flag_match_type = match_type;
+                    flag_match_policy_id = match_policy_id;
+                    flag_match_len = 0;
+                    if (serv->flags & SERV_NO_ADDR) {
+                        domain_allowed = false;
+                        flags |= F_NXDOMAIN;
+                        block_match_label = serv->labels;
+                    }
+                    if (serv->flags & SERV_USE_RESOLV) {
+                        domain_allowed = true;
+                        flags &= ~F_NXDOMAIN;
+                        blackhole_server = NULL;
+                    }
+                }
+            } else {
+                // a normal --server directive without domain
+                if (serv->prio > server_match_prio 
+                  || (serv->prio == server_match_prio && (match_type < server_match_type || (match_type == server_match_type && (match_len > server_match_len || *selected_server == NULL))))) {
+                    server_match_prio = serv->prio;
+                    server_match_type = match_type;
+                    server_match_len = match_len;
+                    *selected_server = serv;
+                    *type = serv->flags & (SERV_USE_RESOLV | SERV_NO_REBIND | SERV_DO_DNSSEC);
+                    *domain = NULL;
+                }
+            }
+        }
+    } // for (serv = daemon->servers; serv; serv = serv->next)
+
+  if (blackhole_server != NULL){
+    // blocked by bf
+    *selected_server = blackhole_server;
+    *type = blackhole_server->flags & (SERV_HAS_DOMAIN | SERV_USE_RESOLV | SERV_NO_REBIND | SERV_DO_DNSSEC);
+    *domain = blackhole_server->domain;
+
+    // update the pending address to currently disable forward cache for this addr/port.
+    memcpy(&pending_addr, source_addr, sizeof(union mysockaddr));
+    clock_gettime(CLOCK_REALTIME, &pending_time);
+  }
+
+  if ((server_match_type == MATCH_MAC || server_match_type == MATCH_MAC_GROUP) && header) {
+      // device specific --server is explicitly matched/rejected, cache read/write should be disabled on this request
+      header->hb4 |= HB4_CD;
+  }
+
+  end_t = clock();
+
+  double total_t = (double)(end_t - start_t) * 1000.0 / CLOCKS_PER_SEC;
+
+  if (option_bool(OPT_EXTRALOG))
+    my_syslog (LOG_INFO, "Match times: %lu, Total time taken by CPU: %lf ms\n", match_times, total_t);
   
   if (flags == 0 && !(qtype & (F_QUERY | F_DNSSECOK)) && 
       option_bool(OPT_NODOTS_LOCAL) && !strchr(qdomain, '.') && namelen != 0)
@@ -229,6 +1104,8 @@ static unsigned int search_servers(time_t now, union all_addr **addrpp, unsigned
 
   if (flags)
     {
+       if (flags & F_NXDOMAIN)
+         flags = F_NXDOMAIN;
        if (flags == F_NXDOMAIN || flags == F_NOERR)
 	 log_query(flags | qtype | F_NEG | F_CONFIG | F_FORWARD, qdomain, NULL, NULL);
        else
@@ -245,13 +1122,33 @@ static unsigned int search_servers(time_t now, union all_addr **addrpp, unsigned
       *type = 0; /* use normal servers for this domain */
       *domain = NULL;
     }
+  free_label_match_desc(desc);
+  
+  if (flags == 0 && (*selected_server != NULL && (*selected_server)->flags & SERV_BF_MATCH)) {
+    // publish message to redis if a bloom filter server is matched
+    char msg[1024];
+    memset(msg, 0, 1024);
+    snprintf(msg, 1024, "{\"mac\":\"%s\",\"bf_path\":\"%s\",\"domain\":\"%s\",\"ip4\":\"%s\",\"ip6\":\"%s\"}", mac_str, (*selected_server)->domain, qdomain, v4_str, v6_str);
+    redis_publish(REDIS_CHANNEL_BF_SERV_MATCH, msg);
+  }
+  if (flags == F_NXDOMAIN) {
+    // use common [ACL] prefix for allow/block logs, which can be used in rsyslog filter rules
+    char *label = NULL;
+    if (block_match_label != NULL)
+      label = block_match_label->name;
+    my_syslog(LOG_INFO, _("[ACL][Blocked]ts=%lu mac=%s sh=%s sh6=%s dn=%s lbl=%s pid=%d"), time(NULL), mac_str, v4_str, v6_str, qdomain, label, flag_match_policy_id);
+  } else if (flags == 0 || flags == F_IPV4 || flags == F_IPV6) {
+    my_syslog(LOG_INFO, _("[ACL][Allowed]ts=%lu mac=%s sh=%s sh6=%s dn=%s pid=%d"), time(NULL), mac_str, v4_str, v6_str, qdomain, flag_match_policy_id);
+  }
+  
   return  flags;
 }
 
 static int forward_query(int udpfd, union mysockaddr *udpaddr,
 			 union all_addr *dst_addr, unsigned int dst_iface,
 			 struct dns_header *header, size_t plen, time_t now, 
-			 struct frec *forward, int ad_reqd, int do_bit)
+			 struct frec *forward, int ad_reqd, int do_bit,
+			 int lookup_cache, char* limit, struct in_addr local_addr, struct in_addr local_netmask, int have_psuedoheader)
 {
   char *domain = NULL;
   int type = SERV_DO_DNSSEC, norebind = 0;
@@ -259,6 +1156,8 @@ static int forward_query(int udpfd, union mysockaddr *udpaddr,
   unsigned int flags = 0;
   unsigned int fwd_flags = 0;
   struct server *start = NULL;
+  struct server *selected_server = NULL;
+  unsigned int fwmark = 0;
   void *hash = hash_questions(header, plen, daemon->namebuff);
 #ifdef HAVE_DNSSEC
   int do_dnssec = 0;
@@ -344,59 +1243,45 @@ static int forward_query(int udpfd, union mysockaddr *udpaddr,
       do_dnssec = forward->sentto->flags & SERV_DO_DNSSEC;
 #endif
 
-      if (!(start = forward->sentto->next))
-	start = daemon->servers; /* at end of list, recycle */
+      if (forward->pref)
+        selected_server = forward->pref;
+
+      if (forward->pref && !(forward->pref->flags & SERV_FROM_RESOLV)) {
+        // lock on preferred server that is not in resolv conf file
+        start = forward->pref;
+      } else {
+        if (!(start = forward->sentto->next))
+          start = daemon->servers; /* at end of list, recycle */
+      }
       header->id = htons(forward->new_id);
     }
   else 
     {
-      /* Query from new source, but the same query may be in progress
-	 from another source. If so, just add this client to the
-	 list that will get the reply.*/
-	 
-      if (!option_bool(OPT_ADD_MAC) && !option_bool(OPT_MAC_B64) &&
-	  (forward = lookup_frec_by_query(hash, fwd_flags)))
-	{
-	  /* Note whine_malloc() zeros memory. */
-	  if (!daemon->free_frec_src &&
-	      daemon->frec_src_count < daemon->ftabsize &&
-	      (daemon->free_frec_src = whine_malloc(sizeof(struct frec_src))))
-	    {
-	      daemon->frec_src_count++;
-	      daemon->free_frec_src->next = NULL;
-	    }
-	  
-	  /* If we've been spammed with many duplicates, just drop the query. */
-	  if (daemon->free_frec_src)
-	    {
-	      struct frec_src *new = daemon->free_frec_src;
-	      daemon->free_frec_src = new->next;
-	      new->next = forward->frec_src.next;
-	      forward->frec_src.next = new;
-	      new->orig_id = ntohs(header->id);
-	      new->source = *udpaddr;
-	      new->dest = *dst_addr;
-	      new->log_id = daemon->log_id;
-	      new->iface = dst_iface;
-	    }
-	  
-	  return 1;
-	}
-	
       if (gotname)
-	flags = search_servers(now, &addrp, gotname, daemon->namebuff, &type, &domain, &norebind);
+	flags = search_servers(now, &addrp, gotname, daemon->namebuff, &type, &domain, &norebind, udpaddr, header, &selected_server, &fwmark);
       
 #ifdef HAVE_DNSSEC
       do_dnssec = type & SERV_DO_DNSSEC;
 #endif
       type &= ~SERV_DO_DNSSEC;      
-      
+     
+      if (!flags && lookup_cache) {
+        // return answer from cache if available, match cname labels
+        size_t m = answer_request(header, limit, plen, local_addr, local_netmask, now, udpaddr, ad_reqd, do_bit, have_psuedoheader);
+
+        if (m > 0 && udpfd != -1) {
+          send_from(udpfd, option_bool(OPT_NOWILD) || option_bool(OPT_CLEVERBIND), (char *)header, m, udpaddr, dst_addr, dst_iface);
+          return 0;
+        }
+      }
+
       if (daemon->servers && !flags)
 	forward = get_new_frec(now, NULL, NULL);
       /* table full - flags == 0, return REFUSED */
       
       if (forward)
 	{
+    forward->mark = fwmark;
 	  forward->frec_src.source = *udpaddr;
 	  forward->frec_src.orig_id = ntohs(header->id);
 	  forward->frec_src.dest = *dst_addr;
@@ -498,16 +1383,36 @@ static int forward_query(int udpfd, union mysockaddr *udpaddr,
 	  if (forward->flags & FREC_TEST_PKTSZ)
 	    PUTSHORT(SAFE_PKTSZ, pheader);
 	}
-      
-      while (1)
+
+  char mac_str[18];
+  struct in_addr *ipv4_addr = NULL;
+  struct in6_addr *ipv6_addr = NULL;
+  char v4_str[INET_ADDRSTRLEN];
+  char v6_str[INET6_ADDRSTRLEN];
+  memset(v4_str, 0, INET_ADDRSTRLEN);
+  memset(v6_str, 0, INET6_ADDRSTRLEN);
+  char subdomains[MAX_SUB_DOMAINS][MAX_DOMAIN_LEN];
+  size_t subdomain_cnt = 0;
+  
+  convert_mac_and_ipv4(udpaddr, now, mac_str, &ipv4_addr, &ipv6_addr, v4_str, v6_str);
+
+  struct label_match_desc *desc = get_matched_labels(mac_str, ipv4_addr, v4_str, daemon->namebuff, subdomains, &subdomain_cnt);
+
+  while (1)
 	{ 
 	  /* only send to servers dealing with our domain.
 	     domain may be NULL, in which case server->domain 
 	     must be NULL also. */
 	  
+          int match_type = 0;
+          int policy_id = 0;
+          unsigned int match_len = 0;
 	  if (type == (start->flags & SERV_TYPE) &&
 	      (type != SERV_HAS_DOMAIN || hostname_isequal(domain, start->domain)) &&
-	      !(start->flags & (SERV_LITERAL_ADDRESS | SERV_LOOP)))
+	      (selected_server == NULL || (selected_server->flags & start->flags & SERV_FROM_RESOLV) || start == selected_server) &&
+                !(start->flags & (SERV_LITERAL_ADDRESS | SERV_LOOP)) &&
+                per_device_domain_matched(mac_str, start->source_mac_addrs, start->labels, desc, &match_type, &match_len, &policy_id) // mac address is not set or matches the source mac address of this request
+             )
 	    {
 	      int fd;
 
@@ -542,6 +1447,8 @@ static int forward_query(int udpfd, union mysockaddr *udpaddr,
 			setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(unsigned int));
 		    }
 #endif
+      if (forward->mark != 0)
+        setsockopt(fd, SOL_SOCKET, SO_MARK, &forward->mark, sizeof(unsigned int));
 		}
 	      
 #ifdef HAVE_DNSSEC
@@ -586,6 +1493,10 @@ static int forward_query(int udpfd, union mysockaddr *udpaddr,
 		  start->queries++;
 		  forwarded = 1;
 		  forward->sentto = start;
+      if (selected_server)
+        forward->pref = selected_server;
+      else
+        forward->pref = NULL;
 		  if (!forward->forwardall) 
 		    break;
 		  forward->forwardall++;
@@ -599,12 +1510,16 @@ static int forward_query(int udpfd, union mysockaddr *udpaddr,
 	    break;
 	}
       
-      if (forwarded)
-	return 1;
+      if (forwarded) {
+        free_label_match_desc(desc);
+        return 1;
+      }
+	
       
       /* could not send on, prepare to return */ 
       header->id = htons(forward->frec_src.orig_id);
       free_frec(forward); /* cancel */
+      free_label_match_desc(desc);
     }	  
   
   /* could not send on, return empty answer or address if known for whole domain */
@@ -628,6 +1543,9 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
   int munged = 0, is_sign;
   unsigned int rcode = RCODE(header);
   size_t plen; 
+  char subdomains[MAX_SUB_DOMAINS][MAX_DOMAIN_LEN];
+  size_t subdomain_cnt = 0;
+  unsigned int match_len = 0;
   
   (void)ad_reqd;
   (void)do_bit;
@@ -639,17 +1557,25 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
       /* Similar algorithm to search_servers. */
       struct ipsets *ipset_pos;
       unsigned int namelen = strlen(daemon->namebuff);
-      unsigned int matchlen = 0;
+      int num_of_changed_sets = 0;
+      subdomain_cnt = get_subdomains (daemon->namebuff, subdomains, MAX_SUB_DOMAINS);
+
       for (ipset_pos = daemon->ipsets; ipset_pos; ipset_pos = ipset_pos->next) 
 	{
 	  unsigned int domainlen = strlen(ipset_pos->domain);
+    int use_redis = ipset_pos->use_redis;
 	  char *matchstart = daemon->namebuff + namelen - domainlen;
-	  if (namelen >= domainlen && hostname_isequal(matchstart, ipset_pos->domain) &&
-	      (domainlen == 0 || namelen == domainlen || *(matchstart - 1) == '.' ) &&
-	      domainlen >= matchlen) 
+	  if ((use_redis == 0 && namelen >= domainlen && hostname_isequal(matchstart, ipset_pos->domain) &&
+	      (domainlen == 0 || namelen == domainlen || *(matchstart - 1) == '.' )) || (use_redis == 1 && subdomain_redis_set_match(subdomains, subdomain_cnt, ipset_pos->domain, &match_len))) 
 	    {
-	      matchlen = domainlen;
-	      sets = ipset_pos->sets;
+        if (!sets) {
+          sets = whine_malloc(sizeof (char*) * 6); // hard limit, add ip addresses to at most 5 ipsets
+          memset(sets, 0, sizeof (char*) * 6);
+        }
+        for (size_t i = 0; *(ipset_pos->sets + i) != NULL && num_of_changed_sets < 6; i++) {
+          *(sets + num_of_changed_sets) = *(ipset_pos->sets + i);
+          num_of_changed_sets++;
+        }
 	    }
 	}
     }
@@ -762,6 +1688,9 @@ static size_t process_reply(struct dns_header *header, time_t now, struct server
 	  cache_secure = 0;
 	}
 
+      if (sets)
+        free(sets);
+
       if (doctored)
 	cache_secure = 0;
     }
@@ -866,7 +1795,8 @@ void reply_query(int fd, int family, time_t now)
      the query from the reply. */
   if ((RCODE(header) == REFUSED || RCODE(header) == SERVFAIL) &&
       forward->forwardall == 0 &&
-      !(forward->flags & FREC_HAS_EXTRADATA))
+      !(forward->flags & FREC_HAS_EXTRADATA) &&
+      !forward->pref) // do not attempt to send to another server if frec has preferred server
     /* for broken servers, attempt to send to another one. */
     {
       unsigned char *pheader;
@@ -967,7 +1897,8 @@ void reply_query(int fd, int family, time_t now)
 		header->hb4 |= HB4_AD;
 	      if (forward->flags & FREC_DO_QUESTION)
 		add_do_bit(header, nn,  (unsigned char *)pheader + plen);
-	      forward_query(-1, NULL, NULL, 0, header, nn, now, forward, forward->flags & FREC_AD_QUESTION, forward->flags & FREC_DO_QUESTION);
+	      struct in_addr netmask, dst_addr_4;
+              forward_query(-1, NULL, NULL, 0, header, nn, now, forward, forward->flags & FREC_AD_QUESTION, forward->flags & FREC_DO_QUESTION, 0, 0, dst_addr_4, netmask, 0);
 	      return;
 	    }
 	}
@@ -1091,6 +2022,8 @@ void reply_query(int fd, int family, time_t now)
 		      int querytype, fd, type = SERV_DO_DNSSEC;
 		      struct frec *next = new->next;
 		      char *domain;
+		      struct server* selected_server = NULL;\
+          unsigned int fwmark = 0;
 		      
 		      *new = *forward; /* copy everything, then overwrite */
 		      new->next = next;
@@ -1099,7 +2032,7 @@ void reply_query(int fd, int family, time_t now)
 		      /* Find server to forward to. This will normally be the 
 			 same as for the original query, but may be another if
 			 servers for domains are involved. */		      
-		      if (search_servers(now, NULL, F_DNSSECOK, daemon->keyname, &type, &domain, NULL) == 0)
+		      if (search_servers(now, NULL, F_DNSSECOK, daemon->keyname, &type, &domain, NULL, NULL, NULL, &selected_server, &fwmark) == 0)
 			{
 			  struct server *start, *new_server = NULL;
 			  start = server = forward->sentto;
@@ -1197,6 +2130,9 @@ void reply_query(int fd, int family, time_t now)
 				setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(unsigned int));
 			    }
 #endif
+        if (orig->mark != 0) {
+          setsockopt(fd, SOL_SOCKET, SO_MARK, &orig->mark, sizeof(unsigned int));
+        }
 			  
 #ifdef HAVE_DUMPFILE
 			  dump_packet(DUMP_SEC_QUERY, (void *)header, (size_t)nn, NULL, &server->addr);
@@ -1631,17 +2567,9 @@ void receive_query(struct listener *listen, time_t now)
       if (header->hb4 & HB4_AD)
 	ad_reqd = 1;
 
-      m = answer_request(header, ((char *) header) + udp_size, (size_t)n, 
-			 dst_addr_4, netmask, now, ad_reqd, do_bit, have_pseudoheader);
-      
-      if (m >= 1)
-	{
-	  send_from(listen->fd, option_bool(OPT_NOWILD) || option_bool(OPT_CLEVERBIND),
-		    (char *)header, m, &source_addr, &dst_addr, if_index);
-	  daemon->metrics[METRIC_DNS_LOCAL_ANSWERED]++;
-	}
-      else if (forward_query(listen->fd, &source_addr, &dst_addr, if_index,
-			     header, (size_t)n, now, NULL, ad_reqd, do_bit))
+      if (forward_query(listen->fd, &source_addr, &dst_addr, if_index,
+           header, (size_t)n, now, NULL, ad_reqd, do_bit,
+           1, ((char *) header) + udp_size, dst_addr_4, netmask, have_pseudoheader))
 	daemon->metrics[METRIC_DNS_QUERIES_FORWARDED]++;
       else
 	daemon->metrics[METRIC_DNS_LOCAL_ANSWERED]++;
@@ -1666,7 +2594,9 @@ static int tcp_key_recurse(time_t now, int status, struct dns_header *header, si
       char *domain;
       size_t m; 
       unsigned char c1, c2;
+      struct server* selected_server = NULL;
       struct server *firstsendto = NULL;
+      unsigned int fwmark = 0;
       
       /* limit the amount of work we do, to avoid cycling forever on loops in the DNS */
       if (--(*keycount) == 0)
@@ -1707,7 +2637,7 @@ static int tcp_key_recurse(time_t now, int status, struct dns_header *header, si
       /* Find server to forward to. This will normally be the 
 	 same as for the original query, but may be another if
 	 servers for domains are involved. */		      
-      if (search_servers(now, NULL, F_DNSSECOK, keyname, &type, &domain, NULL) != 0)
+      if (search_servers(now, NULL, F_DNSSECOK, keyname, &type, &domain, NULL, NULL, NULL, &selected_server, &fwmark) != 0)
 	{
 	  new_status = STAT_ABANDONED;
 	  break;
@@ -1748,6 +2678,9 @@ static int tcp_key_recurse(time_t now, int status, struct dns_header *header, si
 	      if (have_mark)
 		setsockopt(server->tcpfd, SOL_SOCKET, SO_MARK, &mark, sizeof(unsigned int));
 #endif	
+
+        if (fwmark != 0)
+          setsockopt(server->tcpfd, SOL_SOCKET, SO_MARK, &fwmark, sizeof(unsigned int));
 	      
 	      if (!local_bind(server->tcpfd,  &server->source_addr, server->interface, 0, 1))
 		{
@@ -1849,6 +2782,8 @@ unsigned char *tcp_request(int confd, time_t now,
   unsigned char *pheader;
   unsigned int mark = 0;
   int have_mark = 0;
+  struct server* selected_server = NULL;
+  unsigned int fwmark = 0;
 
   (void)mark;
   (void)have_mark;
@@ -1901,14 +2836,28 @@ unsigned char *tcp_request(int confd, time_t now,
 	}
     }
 
-  while (1)
+    char mac_str[18];
+    struct in_addr *ipv4_addr = NULL;
+    struct in6_addr *ipv6_addr = NULL;
+    char v4_str[INET_ADDRSTRLEN];
+    char v6_str[INET6_ADDRSTRLEN];
+    memset(v4_str, 0, INET_ADDRSTRLEN);
+    memset(v6_str, 0, INET6_ADDRSTRLEN);
+    char subdomains[MAX_SUB_DOMAINS][MAX_DOMAIN_LEN];
+    size_t subdomain_cnt = 0;
+    convert_mac_and_ipv4(&peer_addr, now, mac_str, &ipv4_addr, &ipv6_addr, v4_str, v6_str);
+    struct label_match_desc *desc = get_matched_labels(mac_str, ipv4_addr, v4_str, daemon->namebuff, subdomains, &subdomain_cnt);
+
+    while (1)
     {
       if (query_count == TCP_MAX_QUERIES ||
 	  !packet ||
 	  !read_write(confd, &c1, 1, 1) || !read_write(confd, &c2, 1, 1) ||
 	  !(size = c1 << 8 | c2) ||
-	  !read_write(confd, payload, size, 1))
+	  !read_write(confd, payload, size, 1)) {
+        free_label_match_desc(desc);
        	return packet; 
+    }
   
       if (size < (int)sizeof(struct dns_header))
 	continue;
@@ -1974,242 +2923,255 @@ unsigned char *tcp_request(int confd, time_t now,
 	    do_bit = 1; /* do bit */ 
 	}
 
+  unsigned int flags = 0;
+  union all_addr *addrp = NULL;
+  int type = SERV_DO_DNSSEC;
+  char *domain = NULL;
+  int ad_reqd;
+  m = 0;
+
+  if (gotname)
+    flags = search_servers(now, &addrp, gotname, daemon->namebuff, &type, &domain, &norebind, &peer_addr, header, &selected_server, &fwmark);
+
+  if (!flags) {
 #ifdef HAVE_AUTH
-      if (auth_dns)
-	m = answer_auth(header, ((char *) header) + 65536, (size_t)size, now, &peer_addr, 
-			local_auth, do_bit, have_pseudoheader);
-      else
+    if (auth_dns)
+      m = answer_auth(header, ((char *) header) + 65536, (size_t)size, now, &peer_addr,
+                      local_auth, do_bit, have_pseudoheader);
+    else
 #endif
-	{
-	   int ad_reqd = do_bit;
-	   /* RFC 6840 5.7 */
-	   if (header->hb4 & HB4_AD)
-	     ad_reqd = 1;
-	   
-	   /* m > 0 if answered from cache */
-	   m = answer_request(header, ((char *) header) + 65536, (size_t)size, 
-			      dst_addr_4, netmask, now, ad_reqd, do_bit, have_pseudoheader);
-	  
-	  /* Do this by steam now we're not in the select() loop */
-	  check_log_writer(1); 
-	  
-	  if (m == 0)
-	    {
-	      unsigned int flags = 0;
-	      union all_addr *addrp = NULL;
-	      int type = SERV_DO_DNSSEC;
-	      char *domain = NULL;
-	      unsigned char *oph = find_pseudoheader(header, size, NULL, NULL, NULL, NULL);
+    {
+      ad_reqd = do_bit;
+      /* RFC 6840 5.7 */
+      if (header->hb4 & HB4_AD)
+        ad_reqd = 1;
 
-	      size = add_edns0_config(header, size, ((unsigned char *) header) + 65536, &peer_addr, now, &check_subnet, &cacheable);
+      /* m > 0 if answered from cache */
+      m = answer_request(header, ((char *) header) + 65536, (size_t)size,
+                         dst_addr_4, netmask, now, &peer_addr, ad_reqd, do_bit, have_pseudoheader);
+    }
+  }
 
-	      if (gotname)
-		flags = search_servers(now, &addrp, gotname, daemon->namebuff, &type, &domain, &norebind);
+  if (!flags && m == 0) {
+    check_log_writer(1);
+    unsigned char *oph = find_pseudoheader(header, size, NULL, NULL, NULL, NULL);
+
+    size = add_edns0_config(header, size, ((unsigned char *) header) + 65536, &peer_addr, now, &check_subnet, &cacheable);
 
 #ifdef HAVE_DNSSEC
-	      if (option_bool(OPT_DNSSEC_VALID) && (type & SERV_DO_DNSSEC))
-		{
-		  size = add_do_bit(header, size, ((unsigned char *) header) + 65536);
-		  
-		  /* For debugging, set Checking Disabled, otherwise, have the upstream check too,
+    if (option_bool(OPT_DNSSEC_VALID) && (type & SERV_DO_DNSSEC))
+    {
+      size = add_do_bit(header, size, ((unsigned char *) header) + 65536);
+
+      /* For debugging, set Checking Disabled, otherwise, have the upstream check too,
 		     this allows it to select auth servers when one is returning bad data. */
-		  if (option_bool(OPT_DNSSEC_DEBUG))
-		    header->hb4 |= HB4_CD;
-		}
+      if (option_bool(OPT_DNSSEC_DEBUG))
+        header->hb4 |= HB4_CD;
+    }
 #endif
 
-	      /* Check if we added a pheader on forwarding - may need to
+    /* Check if we added a pheader on forwarding - may need to
 		 strip it from the reply. */
-	      if (!oph && find_pseudoheader(header, size, NULL, NULL, NULL, NULL))
-		added_pheader = 1;
+    if (!oph && find_pseudoheader(header, size, NULL, NULL, NULL, NULL))
+      added_pheader = 1;
 
-	      type &= ~SERV_DO_DNSSEC;
-	      
-	      if (type != 0  || option_bool(OPT_ORDER) || !daemon->last_server)
-		last_server = daemon->servers;
-	      else
-		last_server = daemon->last_server;
-	      
-	      if (!flags && last_server)
-		{
-		  struct server *firstsendto = NULL;
-		  unsigned char hash[HASH_SIZE];
-		  memcpy(hash, hash_questions(header, (unsigned int)size, daemon->namebuff), HASH_SIZE);
+    type &= ~SERV_DO_DNSSEC;
 
-		  /* Loop round available servers until we succeed in connecting to one.
+    if (type != 0  || option_bool(OPT_ORDER) || !daemon->last_server)
+      last_server = daemon->servers;
+    else
+      last_server = daemon->last_server;
+
+    if (!flags && last_server)
+    {
+      struct server *firstsendto = NULL;
+      unsigned char hash[HASH_SIZE];
+      memcpy(hash, hash_questions(header, (unsigned int)size, daemon->namebuff), HASH_SIZE);
+
+      /* Loop round available servers until we succeed in connecting to one.
 		     Note that this code subtly ensures that consecutive queries on this connection
 		     which can go to the same server, do so. */
-		  while (1) 
-		    {
-		      int data_sent = 0;
+      while (1)
+      {
+        int data_sent = 0;
 
-		      if (!firstsendto)
-			firstsendto = last_server;
-		      else
-			{
-			  if (!(last_server = last_server->next))
-			    last_server = daemon->servers;
-			  
-			  if (last_server == firstsendto)
-			    break;
-			}
-		      
-		      /* server for wrong domain */
-		      if (type != (last_server->flags & SERV_TYPE) ||
-			  (type == SERV_HAS_DOMAIN && !hostname_isequal(domain, last_server->domain)) ||
-			  (last_server->flags & (SERV_LITERAL_ADDRESS | SERV_LOOP)))
-			continue;
+        if (!firstsendto)
+          firstsendto = last_server;
+        else
+        {
+          if (!(last_server = last_server->next))
+            last_server = daemon->servers;
 
-		    retry:
-		      *length = htons(size);
+          if (last_server == firstsendto)
+            break;
+        }
 
-		      if (last_server->tcpfd == -1)
-			{
-			  if ((last_server->tcpfd = socket(last_server->addr.sa.sa_family, SOCK_STREAM, 0)) == -1)
-			    continue;
-			  
+        /* server for wrong domain */
+        int match_type = 0;
+        int policy_id = 0;
+        unsigned int match_len = 0;
+        if (type != (last_server->flags & SERV_TYPE) ||
+            (type == SERV_HAS_DOMAIN && !hostname_isequal(domain, last_server->domain)) ||
+            (selected_server != NULL && !(selected_server->flags & last_server->flags & SERV_FROM_RESOLV) && last_server != selected_server) ||
+            (last_server->flags & (SERV_LITERAL_ADDRESS | SERV_LOOP)) ||
+            !per_device_domain_matched(mac_str, last_server->source_mac_addrs, last_server->labels, desc, &match_type, &match_len, &policy_id))
+          continue;
+
+      retry:
+        *length = htons(size);
+
+        if (last_server->tcpfd == -1)
+        {
+          if ((last_server->tcpfd = socket(last_server->addr.sa.sa_family, SOCK_STREAM, 0)) == -1)
+            continue;
+
 #ifdef HAVE_CONNTRACK
-			  /* Copy connection mark of incoming query to outgoing connection. */
-			  if (have_mark)
-			    setsockopt(last_server->tcpfd, SOL_SOCKET, SO_MARK, &mark, sizeof(unsigned int));
-#endif			  
-		      
-			  if ((!local_bind(last_server->tcpfd,  &last_server->source_addr, last_server->interface, 0, 1)))
-			    {
-			      close(last_server->tcpfd);
-			      last_server->tcpfd = -1;
-			      continue;
-			    }
-			  
-#ifdef MSG_FASTOPEN
-			    while(retry_send(sendto(last_server->tcpfd, packet, size + sizeof(u16),
-						    MSG_FASTOPEN, &last_server->addr.sa, sa_len(&last_server->addr))));
-			    
-			    if (errno == 0)
-			      data_sent = 1;
+          /* Copy connection mark of incoming query to outgoing connection. */
+          if (have_mark)
+            setsockopt(last_server->tcpfd, SOL_SOCKET, SO_MARK, &mark, sizeof(unsigned int));
 #endif
-			    
-			    if (!data_sent && connect(last_server->tcpfd, &last_server->addr.sa, sa_len(&last_server->addr)) == -1)
-			    {
-			      close(last_server->tcpfd);
-			      last_server->tcpfd = -1;
-			      continue;
-			    }
-			  
-			  last_server->flags &= ~SERV_GOT_TCP;
-			}
-		      
-		      /* get query name again for logging - may have been overwritten */
-		      if (!(gotname = extract_request(header, (unsigned int)size, daemon->namebuff, &qtype)))
-			strcpy(daemon->namebuff, "query");
-		      
-		      if ((!data_sent && !read_write(last_server->tcpfd, packet, size + sizeof(u16), 0)) ||
-			  !read_write(last_server->tcpfd, &c1, 1, 1) ||
-			  !read_write(last_server->tcpfd, &c2, 1, 1) ||
-			  !read_write(last_server->tcpfd, payload, (c1 << 8) | c2, 1))
-			{
-			  close(last_server->tcpfd);
-			  last_server->tcpfd = -1;
-			  /* We get data then EOF, reopen connection to same server,
+          if (fwmark != 0) {
+            setsockopt(last_server->tcpfd, SOL_SOCKET, SO_MARK, &fwmark, sizeof(unsigned int));
+          }
+
+          if ((!local_bind(last_server->tcpfd,  &last_server->source_addr, last_server->interface, 0, 1)))
+          {
+            close(last_server->tcpfd);
+            last_server->tcpfd = -1;
+            continue;
+          }
+
+#ifdef MSG_FASTOPEN
+          while (retry_send(sendto(last_server->tcpfd, packet, size + sizeof(u16),
+                                   MSG_FASTOPEN, &last_server->addr.sa, sa_len(&last_server->addr))))
+            ;
+
+          if (errno == 0)
+            data_sent = 1;
+#endif
+
+          if (!data_sent && connect(last_server->tcpfd, &last_server->addr.sa, sa_len(&last_server->addr)) == -1)
+          {
+            close(last_server->tcpfd);
+            last_server->tcpfd = -1;
+            continue;
+          }
+
+          last_server->flags &= ~SERV_GOT_TCP;
+        }
+
+        /* get query name again for logging - may have been overwritten */
+        if (!(gotname = extract_request(header, (unsigned int)size, daemon->namebuff, &qtype)))
+          strcpy(daemon->namebuff, "query");
+
+        if ((!data_sent && !read_write(last_server->tcpfd, packet, size + sizeof(u16), 0)) ||
+            !read_write(last_server->tcpfd, &c1, 1, 1) ||
+            !read_write(last_server->tcpfd, &c2, 1, 1) ||
+            !read_write(last_server->tcpfd, payload, (c1 << 8) | c2, 1))
+        {
+          close(last_server->tcpfd);
+          last_server->tcpfd = -1;
+          /* We get data then EOF, reopen connection to same server,
 			     else try next. This avoids DoS from a server which accepts
 			     connections and then closes them. */
-			  if (last_server->flags & SERV_GOT_TCP)
-			    goto retry;
-			  else
-			    continue;
-			}
-		      
-		      last_server->flags |= SERV_GOT_TCP;
+          if (last_server->flags & SERV_GOT_TCP)
+            goto retry;
+          else
+            continue;
+        }
 
-		      m = (c1 << 8) | c2;
-		      
-		      if (last_server->addr.sa.sa_family == AF_INET)
-			log_query(F_SERVER | F_IPV4 | F_FORWARD, daemon->namebuff, 
-				  (union all_addr *)&last_server->addr.in.sin_addr, NULL); 
-		      else
-			log_query(F_SERVER | F_IPV6 | F_FORWARD, daemon->namebuff, 
-				  (union all_addr *)&last_server->addr.in6.sin6_addr, NULL);
+        last_server->flags |= SERV_GOT_TCP;
+
+        m = (c1 << 8) | c2;
+
+        if (last_server->addr.sa.sa_family == AF_INET)
+          log_query(F_SERVER | F_IPV4 | F_FORWARD, daemon->namebuff,
+                    (union all_addr *)&last_server->addr.in.sin_addr, NULL);
+        else
+          log_query(F_SERVER | F_IPV6 | F_FORWARD, daemon->namebuff,
+                    (union all_addr *)&last_server->addr.in6.sin6_addr, NULL);
 
 #ifdef HAVE_DNSSEC
-		      if (option_bool(OPT_DNSSEC_VALID) && !checking_disabled && (last_server->flags & SERV_DO_DNSSEC))
-			{
-			  int keycount = DNSSEC_WORK; /* Limit to number of DNSSEC questions, to catch loops and avoid filling cache. */
-			  int status = tcp_key_recurse(now, STAT_OK, header, m, 0, daemon->namebuff, daemon->keyname, 
-						       last_server, have_mark, mark, &keycount);
-			  char *result, *domain = "result";
-			  
-			  if (status == STAT_ABANDONED)
-			    {
-			      result = "ABANDONED";
-			      status = STAT_BOGUS;
-			    }
-			  else
-			    result = (status == STAT_SECURE ? "SECURE" : (status == STAT_INSECURE ? "INSECURE" : "BOGUS"));
-			  
-			  if (status == STAT_BOGUS && extract_request(header, m, daemon->namebuff, NULL))
-			    domain = daemon->namebuff;
+        if (option_bool(OPT_DNSSEC_VALID) && !checking_disabled && (last_server->flags & SERV_DO_DNSSEC))
+        {
+          int keycount = DNSSEC_WORK; /* Limit to number of DNSSEC questions, to catch loops and avoid filling cache. */
+          int status = tcp_key_recurse(now, STAT_OK, header, m, 0, daemon->namebuff, daemon->keyname,
+                                       last_server, have_mark, mark, &keycount);
+          char *result, *domain = "result";
 
-			  log_query(F_SECSTAT, domain, NULL, result);
-			  
-			  if (status == STAT_BOGUS)
-			    {
-			      no_cache_dnssec = 1;
-			      bogusanswer = 1;
-			    }
+          if (status == STAT_ABANDONED)
+          {
+            result = "ABANDONED";
+            status = STAT_BOGUS;
+          }
+          else
+            result = (status == STAT_SECURE ? "SECURE" : (status == STAT_INSECURE ? "INSECURE" : "BOGUS"));
 
-			  if (status == STAT_SECURE)
-			    cache_secure = 1;
-			}
+          if (status == STAT_BOGUS && extract_request(header, m, daemon->namebuff, NULL))
+            domain = daemon->namebuff;
+
+          log_query(F_SECSTAT, domain, NULL, result);
+
+          if (status == STAT_BOGUS)
+          {
+            no_cache_dnssec = 1;
+            bogusanswer = 1;
+          }
+
+          if (status == STAT_SECURE)
+            cache_secure = 1;
+        }
 #endif
 
-		      /* restore CD bit to the value in the query */
-		      if (checking_disabled)
-			header->hb4 |= HB4_CD;
-		      else
-			header->hb4 &= ~HB4_CD;
-		      
-		      /* There's no point in updating the cache, since this process will exit and
+        /* restore CD bit to the value in the query */
+        if (checking_disabled)
+          header->hb4 |= HB4_CD;
+        else
+          header->hb4 &= ~HB4_CD;
+
+        /* There's no point in updating the cache, since this process will exit and
 			 lose the information after a few queries. We make this call for the alias and 
 			 bogus-nxdomain side-effects. */
-		      /* If the crc of the question section doesn't match the crc we sent, then
+        /* If the crc of the question section doesn't match the crc we sent, then
 			 someone might be attempting to insert bogus values into the cache by 
 			 sending replies containing questions and bogus answers. */
-		      if (memcmp(hash, hash_questions(header, (unsigned int)m, daemon->namebuff), HASH_SIZE) != 0)
-			{ 
-			  m = 0;
-			  break;
-			}
+        if (memcmp(hash, hash_questions(header, (unsigned int)m, daemon->namebuff), HASH_SIZE) != 0)
+        {
+          m = 0;
+          break;
+        }
 
-		      /* Never cache answers which are contingent on the source or MAC address EDSN0 option,
+        /* Never cache answers which are contingent on the source or MAC address EDSN0 option,
 			 since the cache is ignorant of such things. */
-		      if (!cacheable)
-			no_cache_dnssec = 1;
-		      
-		      m = process_reply(header, now, last_server, (unsigned int)m, 
-					option_bool(OPT_NO_REBIND) && !norebind, no_cache_dnssec, cache_secure, bogusanswer,
-					ad_reqd, do_bit, added_pheader, check_subnet, &peer_addr); 
-		      
-		      break;
-		    }
-		}
-	
-	      /* In case of local answer or no connections made. */
-	      if (m == 0)
-		{
-		  m = setup_reply(header, (unsigned int)size, addrp, flags, daemon->local_ttl);
-		  if (have_pseudoheader)
-		    m = add_pseudoheader(header, m, ((unsigned char *) header) + 65536, daemon->edns_pktsz, 0, NULL, 0, do_bit, 0);
-		}
-	    }
-	}
-	  
-      check_log_writer(1);
-      
-      *length = htons(m);
-           
-      if (m == 0 || !read_write(confd, packet, m + sizeof(u16), 0))
-	return packet;
+        if (!cacheable)
+          no_cache_dnssec = 1;
+
+        m = process_reply(header, now, last_server, (unsigned int)m,
+                          option_bool(OPT_NO_REBIND) && !norebind, no_cache_dnssec, cache_secure, bogusanswer,
+                          ad_reqd, do_bit, added_pheader, check_subnet, &peer_addr);
+
+        break;
+      }
     }
+  } else {
+    if (flags && m == 0) {
+      m = setup_reply(header, (unsigned int)size, addrp, flags, daemon->local_ttl);
+      if (have_pseudoheader)
+        m = add_pseudoheader(header, m, ((unsigned char *) header) + 65536, daemon->edns_pktsz, 0, NULL, 0, do_bit, 0);
+    }
+  }
+
+  check_log_writer(1);
+
+  *length = htons(m);
+
+  if (m == 0 || !read_write(confd, packet, m + sizeof(u16), 0)) {
+    free_label_match_desc(desc);
+    return packet;
+  }
+    }
+
+  free_label_match_desc(desc);
 }
 
 static struct frec *allocate_frec(time_t now)
@@ -2429,8 +3391,15 @@ static struct frec *lookup_frec_by_sender(unsigned short id,
 					  union mysockaddr *addr,
 					  void *hash)
 {
+  struct timespec current;
   struct frec *f;
   struct frec_src *src;
+
+  // If we receive a request that is coming from the same addr/port that previously forwarded to blackhole for comfirmation of bf hit set, disable the cache and hope the hit set is now updated.
+  clock_gettime(CLOCK_REALTIME, &current);
+  if (sockaddr_isequal(&pending_addr, addr) && current.tv_sec - pending_time.tv_sec < 20) {
+    return NULL;
+  }
 
   for (f = daemon->frec_list; f; f = f->next)
     if (f->sentto &&
