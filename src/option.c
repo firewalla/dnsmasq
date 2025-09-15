@@ -200,6 +200,12 @@ struct myoption {
 #define LOPT_TAG_TAG 389
 #define LOPT_REDIS_ZSET_MATCH 390
 #define LOPT_REDIS_ZSET_MATCH_HIGH 391
+#define LOPT_SERVER_BF_EXACT 392
+#define LOPT_SERVER_BF_EXACT_HIGH 393
+#define LOPT_SERVER_BF_EXACT_ULTRA_HIGH 394
+#define LOPT_L1_MINCTTL 395
+#define LOPT_L1_MAXCTTL 396
+#define LOPT_L1_CACHE_SIZE 397
 
 #ifdef HAVE_GETOPT_LONG
 static const struct option opts[] =  
@@ -264,6 +270,9 @@ static const struct myoption opts[] =
     { "server-bf-high", 1, 0, LOPT_SERVER_BF_HIGH},
     { "server-bf", 1, 0, LOPT_SERVER_BF},
 	{ "server-bf-uhigh", 1, 0, LOPT_SERVER_BF_ULTRA_HIGH},
+    { "server-bf-exact", 1, 0, LOPT_SERVER_BF_EXACT},
+    { "server-bf-exact-high", 1, 0, LOPT_SERVER_BF_EXACT_HIGH},
+    { "server-bf-exact-uhigh", 1, 0, LOPT_SERVER_BF_EXACT_ULTRA_HIGH},
     { "server-high", 1, 0, LOPT_SERVER_HIGH},
     { "address-high", 1, 0, LOPT_ADDRESS_HIGH},
 	{ "server-uhigh", 1, 0, LOPT_SERVER_ULTRA_HIGH},
@@ -350,6 +359,9 @@ static const struct myoption opts[] =
     { "max-ttl", 1, 0, LOPT_MAXTTL },
     { "min-cache-ttl", 1, 0, LOPT_MINCTTL },
     { "max-cache-ttl", 1, 0, LOPT_MAXCTTL },
+    { "l1-cache-size", 1, 0, LOPT_L1_CACHE_SIZE},
+    { "min-l1-cache-ttl", 1, 0, LOPT_L1_MINCTTL },
+    { "max-l1-cache-ttl", 1, 0, LOPT_L1_MAXCTTL },
     { "dhcp-alternate-port", 2, 0, LOPT_ALTPORT },
     { "dhcp-scriptuser", 1, 0, LOPT_SCRIPTUSR },
     { "min-port", 1, 0, LOPT_MINPORT },
@@ -478,6 +490,9 @@ static struct {
   { LOPT_MAXTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live in seconds for maximum TTL to send to clients."), NULL },
   { LOPT_MAXCTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live ceiling for cache."), NULL },
   { LOPT_MINCTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live floor for cache."), NULL },
+  { LOPT_L1_CACHE_SIZE, ARG_ONE, "<integer>", gettext_noop("Specify size of l1 cache (defaults to 10% of normal cachesize)."), NULL },
+  { LOPT_L1_MAXCTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live ceiling for l1 cache(defaults to 30)."), NULL },
+  { LOPT_L1_MINCTTL, ARG_ONE, "<integer>", gettext_noop("Specify time-to-live floor for l1 cache(defaults to 1)."), NULL },
   { 'u', ARG_ONE, "<username>", gettext_noop("Change to this user after startup. (defaults to %s)."), CHUSER }, 
   { 'U', ARG_DUP, "set:<tag>,<class>", gettext_noop("Map DHCP vendor class to tag."), NULL },
   { 'v', 0, NULL, gettext_noop("Display dnsmasq version and copyright information."), NULL },
@@ -1794,6 +1809,52 @@ static void server_list_free(struct server *list)
     }
 }
 
+static int parse_one_bf_entry(char *arg, struct server *newlist, size_t *offset)
+{
+	char *orig_arg = arg;
+	arg = arg + *offset;
+	char *begin = strchr(arg, '<') + 1;
+	char *end = strchr(arg, ',');
+	*end = '\0';
+	char *path = begin;
+	begin = end + 1;
+	end = strchr(begin, ',');
+	*end = '\0';
+	int entries = atoi(begin);
+	begin = end + 1;
+	end = strchr(begin, '>');
+	*end = '\0';
+	double error = atof(begin);
+	arg = end + 1;
+	*offset = arg - orig_arg;
+
+	bloom_filter_t *bfp = opt_malloc(sizeof(bloom_filter_t));
+
+	void *registered = find_dnsproxy(path);
+	if (registered != NULL) {
+	  bfp->bf = registered;
+	} else {
+	  bfp->bf  = dnsproxy_init(entries, error);
+	  // bf initialization failed
+	  if (bfp->bf == NULL)
+	    return -1;
+	  dnsproxy_import(bfp->bf, path);
+	  add_dnsproxy_entry(path, bfp->bf);
+	}
+	      
+	bfp->path = opt_malloc(strlen(path) + 1);
+
+	strcpy(bfp->path, path);
+	if (newlist->bf == NULL)
+	  newlist->bf = bfp;
+	else
+	  {
+	    bfp->next = newlist->bf;
+	    newlist->bf = bfp;
+	  }
+	return 0;
+}
+
 static int one_opt(int option, char *arg, char *errstr, char *gen_err, int command_line, int servers_only)
 {      
   int i;
@@ -2956,6 +3017,9 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	case LOPT_SERVER_ULTRA_HIGH: /* --server-uhigh */
 	case LOPT_ADDRESS_ULTRA_HIGH: /* --address-uhigh */
 	case LOPT_SERVER_BF_ULTRA_HIGH: /* --server-bf-uhigh */
+  case LOPT_SERVER_BF_EXACT: /* --server-bf-exact */
+  case LOPT_SERVER_BF_EXACT_HIGH: /* --server-bf-exact-high */
+  case LOPT_SERVER_BF_EXACT_ULTRA_HIGH: /* --server-bf-exact-uhigh */
 	case LOPT_REDIS_HASH_MATCH_ULTRA_HIGH: /* --redis-hash-match-uhigh */
 	case LOPT_REDIS_MATCH_ULTRA_HIGH: /* redis-match-uhigh */
 	case LOPT_RE_MATCH: /* re-match */
@@ -2966,7 +3030,7 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 
         unhide_metas(arg);
 
-        if (option == LOPT_SERVER_BF || option == LOPT_SERVER_BF_HIGH || option == LOPT_SERVER_BF_ULTRA_HIGH) {
+        if (option == LOPT_SERVER_BF || option == LOPT_SERVER_BF_HIGH || option == LOPT_SERVER_BF_ULTRA_HIGH || option == LOPT_SERVER_BF_EXACT || option == LOPT_SERVER_BF_EXACT_HIGH || option == LOPT_SERVER_BF_EXACT_ULTRA_HIGH) {
           newlist = opt_malloc(sizeof(struct server));
           memset(newlist, 0, sizeof(struct server));
           newlist->flags = SERV_HAS_DOMAIN | SERV_BF_MATCH;
@@ -2982,38 +3046,35 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
             dnsproxy_import = dlsym(daemon->dpso, "dnsproxy_import");
             dnsproxy_check = dlsym(daemon->dpso, "dnsproxy_check");
           }
+          if (option == LOPT_SERVER_BF_EXACT || option == LOPT_SERVER_BF_EXACT_HIGH || option == LOPT_SERVER_BF_EXACT_ULTRA_HIGH)
+            newlist->exact_match = true;
+          else
+            newlist->exact_match = false;
           // <bloom_filter_path,entries,error><allow_set><block_set><passthrough_set>
+	  // might be [<bloom_filter_path1>,<entries>,<error>, <bloom_filter_path2>,<entries>,<error>,...]
           // parse bf_file_path, entries and error
-          char *begin = strchr(arg, '<') + 1;
-          char *end = strchr(arg, ',');
-          *end = '\0';
-          char *path = begin;
-          begin = end + 1;
-          end = strchr(begin, ',');
-          *end = '\0';
-          int entries = atoi(begin);
-          begin = end + 1;
-          end = strchr(begin, '>');
-          *end = '\0';
-          double error = atof(begin);
-          arg = end + 1;
-
-          void *registered = find_dnsproxy(path);
-          if (registered != NULL) {
-            newlist->bf = registered;
-          } else {
-            newlist->bf = dnsproxy_init(entries, error);
-            // bf initialization failed
-            if (newlist->bf == NULL)
-              break;
-            dnsproxy_import(newlist->bf, path);
-            add_dnsproxy_entry(path, newlist->bf);
-          }
-		
-          char * domain = opt_malloc(strlen(path) + 1);
-          memset(domain, 0, strlen(path) + 1);
-          strcpy(domain, path);
-          newlist->domain = domain;
+	  char *begin = arg;
+	  char *end;
+	  size_t offset = 0;
+	  int ret = 0;
+	  if (*begin == '[') { // format for multiple bloom filters
+		end = strchr(begin, ']');
+		if (!end)
+		  ret_err(gen_err);
+		size_t len = end - begin - 1;
+		while (offset < len) {
+			ret = parse_one_bf_entry(arg, newlist, &offset);
+			if (ret)
+			  break;
+			offset++; // skip ','
+		}
+	  } else {
+		ret = parse_one_bf_entry(arg, newlist, &offset);
+		if (ret)
+		  break;
+	  }
+	  newlist->domain = "bloom_filter";
+	  arg += offset;
           // parse allow_set
           begin = strchr(arg, '<') + 1;
           end = strchr(begin, '>');
@@ -3121,9 +3182,9 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
           newlist->flags |= SERV_HASH_DOMAIN;
 
         newlist->prio = PRIO_REG;
-        if (option == LOPT_SERVER_BF_HIGH || option == LOPT_SERVER_HIGH || option == LOPT_ADDRESS_HIGH || option == LOPT_REDIS_MATCH_HIGH || option == LOPT_REDIS_HASH_MATCH_HIGH)
+        if (option == LOPT_SERVER_BF_HIGH || option == LOPT_SERVER_HIGH || option == LOPT_ADDRESS_HIGH || option == LOPT_REDIS_MATCH_HIGH || option == LOPT_REDIS_HASH_MATCH_HIGH || option == LOPT_SERVER_BF_EXACT_HIGH)
           newlist->prio = PRIO_HIGH;
-		if (option == LOPT_SERVER_BF_ULTRA_HIGH || option == LOPT_SERVER_ULTRA_HIGH || option == LOPT_ADDRESS_ULTRA_HIGH || option == LOPT_REDIS_MATCH_ULTRA_HIGH || option == LOPT_REDIS_HASH_MATCH_ULTRA_HIGH)
+		if (option == LOPT_SERVER_BF_ULTRA_HIGH || option == LOPT_SERVER_ULTRA_HIGH || option == LOPT_ADDRESS_ULTRA_HIGH || option == LOPT_REDIS_MATCH_ULTRA_HIGH || option == LOPT_REDIS_HASH_MATCH_ULTRA_HIGH || option == LOPT_SERVER_BF_EXACT_ULTRA_HIGH)
 		  newlist->prio = PRIO_UHIGH;
 	
 	if (servers_only && option == 'S')
@@ -3151,6 +3212,7 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
             if (option == 'A' || option == 'S' || option == LOPT_HASH_ADDRESS || option == LOPT_HASH_ADDRESS_HIGH || option == LOPT_HASH_ADDRESS_ULTRA_HIGH ||
 				option == LOPT_REDIS_MATCH || option == LOPT_REDIS_HASH_MATCH || option == LOPT_REDIS_MATCH_HIGH || option == LOPT_REDIS_HASH_MATCH_HIGH || option == LOPT_REDIS_MATCH_ULTRA_HIGH || option == LOPT_REDIS_HASH_MATCH_ULTRA_HIGH ||
 				option == LOPT_SERVER_BF || option == LOPT_SERVER_BF_HIGH  || option == LOPT_SERVER_BF_ULTRA_HIGH || option == LOPT_SERVER_HIGH || option == LOPT_SERVER_ULTRA_HIGH || option == LOPT_ADDRESS_HIGH || option == LOPT_ADDRESS_ULTRA_HIGH || option == LOPT_RE_MATCH || option == LOPT_RE_MATCH_HIGH || option == LOPT_RE_MATCH_ULTRA_HIGH ||
+        option == LOPT_SERVER_BF_EXACT || option == LOPT_SERVER_BF_EXACT_HIGH || option == LOPT_SERVER_BF_EXACT_ULTRA_HIGH ||
         option == LOPT_REDIS_ZSET_MATCH || option == LOPT_REDIS_ZSET_MATCH_HIGH) {
               newlist->source_mac_addrs = NULL;
               newlist->labels = NULL;
@@ -3294,7 +3356,14 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	 int size;
 	 char *end;
 	 char **sets, **sets_pos;
+	 struct label_t *labels = NULL;
+	 char * label_dilem = NULL;
 	 memset(ipsets, 0, sizeof(struct ipsets));
+	 label_dilem = strchr(arg, '$');
+	 if (label_dilem) {
+	 	labels = parse_labels(label_dilem);
+		*label_dilem = '\0';
+	 }
 	 unhide_metas(arg);
 	 if (arg && *arg == '/') 
 	   {
@@ -3314,6 +3383,7 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 		 ipsets = ipsets->next;
 		 memset(ipsets, 0, sizeof(struct ipsets));
 		 ipsets->domain = domain;
+		 ipsets->labels = labels;
 		 if (option == LOPT_REDIS_IPSET)
 		 	ipsets->use_redis = 1;
 		 arg = end;
@@ -3325,6 +3395,7 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	     ipsets = ipsets->next;
 	     memset(ipsets, 0, sizeof(struct ipsets));
 	     ipsets->domain = "";
+	     ipsets->labels = labels;
 	   }
 	 
 	 if (!arg || !*arg)
@@ -3376,7 +3447,24 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	  }
 	break;
       }
-      
+    case LOPT_L1_CACHE_SIZE: /* --l1-cache-size */
+      {
+	int size;
+	
+	if (!atoi_check(arg, &size))
+	  ret_err(gen_err);
+	else
+	  {
+	    /* zero is OK, and means no caching. */
+	    
+	    if (size < 0)
+	      size = 0;
+	    if (size > 5000000)
+	      size = 5000000;
+            daemon->l1_cachesize = size;
+	  }
+	  break;
+      }
     case 'p':  /* --port */
       if (!atoi_check16(arg, &daemon->port))
 	ret_err(gen_err);
@@ -3436,6 +3524,8 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
     case LOPT_MAXCTTL: /* --max-cache-ttl */
     case LOPT_AUTHTTL: /* --auth-ttl */
     case LOPT_DHCPTTL: /* --dhcp-ttl */
+    case LOPT_L1_MINCTTL: /* --min-l1-cache-ttl */
+    case LOPT_L1_MAXCTTL: /* --max-l1-cache-ttl */
       {
 	int ttl;
 	if (!atoi_check(arg, &ttl))
@@ -3452,6 +3542,10 @@ static int one_opt(int option, char *arg, char *errstr, char *gen_err, int comma
 	  }
 	else if (option == LOPT_MAXCTTL)
 	  daemon->max_cache_ttl = (unsigned long)ttl;
+	else if (option == LOPT_L1_MINCTTL)
+	  daemon->min_l1_cache_ttl = (unsigned long)ttl < MIN_L1_CACHE_TTL? MIN_L1_CACHE_TTL : (unsigned long)ttl;
+	else if (option == LOPT_L1_MAXCTTL)
+	  daemon->max_l1_cache_ttl = (unsigned long)ttl > MAX_L1_CACHE_TTL ? MAX_L1_CACHE_TTL : (unsigned long)ttl;
 	else if (option == LOPT_AUTHTTL)
 	  daemon->auth_ttl = (unsigned long)ttl;
 	else if (option == LOPT_DHCPTTL)
@@ -5690,6 +5784,8 @@ void read_opts(int argc, char **argv, char *compile_opts)
   daemon->soa_expiry = SOA_EXPIRY;
   daemon->max_port = MAX_PORT;
   daemon->min_port = MIN_PORT;
+  daemon->min_l1_cache_ttl = MIN_L1_CACHE_TTL;
+  daemon->max_l1_cache_ttl = MAX_L1_CACHE_TTL;
 
 #ifndef NO_ID
   add_txt("version.bind", "dnsmasq-" VERSION, 0 );
@@ -6051,6 +6147,16 @@ void read_opts(int argc, char **argv, char *compile_opts)
       tail->next = gl->labels;
       gl->labels = extra_labels;
     }
+  }
+
+    
+  if (daemon->min_cache_ttl > daemon->max_cache_ttl)
+    die(_("min-cache-ttl (%lu) is greater than max-cache-ttl (%lu)"),
+        (unsigned long)daemon->min_cache_ttl,
+        (unsigned long)daemon->max_cache_ttl);
+
+  if (daemon->l1_cachesize == 0) {
+	daemon->l1_cachesize = daemon->cachesize / 10; // default to 10% of cachesize
   }
 
   if (testmode)
