@@ -403,7 +403,10 @@ int main (int argc, char **argv)
     {
       cache_init();
 
-      blockdata_init();
+      l1_cache_init(daemon->l1_cachesize);
+
+      blockdata_init(&g_block_cache, daemon->cachesize);
+      blockdata_init(&g_l1_cache->bc, daemon->l1_cachesize);
     }
 
 #ifdef HAVE_INOTIFY
@@ -1447,8 +1450,10 @@ static void async_event(int pipe, time_t now)
 	break;
 	
       case EVENT_DUMP:
-	if (daemon->port != 0)
+	if (daemon->port != 0) {
 	  dump_cache(now);
+    l1_dump_cache(now);
+  }
 	break;
 	
       case EVENT_ALARM:
@@ -1837,7 +1842,7 @@ static void check_dns_listeners(time_t now)
     for (i = 0; i < MAX_PROCS; i++)
       if (daemon->tcp_pipes[i] != -1 &&
 	  poll_check(daemon->tcp_pipes[i], POLLIN | POLLHUP) &&
-	  !cache_recv_insert(now, daemon->tcp_pipes[i]))
+	  !cache_recv_insert_wrapper(now, daemon->tcp_pipes[i]))
 	{
 	  close(daemon->tcp_pipes[i]);
 	  daemon->tcp_pipes[i] = -1;	

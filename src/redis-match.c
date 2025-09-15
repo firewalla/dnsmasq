@@ -10,6 +10,8 @@
 #include <stdio.h>
 
 static redisContext *c = NULL;
+static  struct timeval s_cmd_timeout = {0, 50000}; // 50ms timeout for commands
+static struct timeval s_connect_timeout = {0, 500000}; // 500ms connect timeout
 
 static redisContext* __get_redis_context()
 {
@@ -19,7 +21,8 @@ static redisContext* __get_redis_context()
 			redisFree(c);
 			c = NULL;
 		}
-		c = redisConnect("127.0.0.1", 6379);
+		// c = redisConnect("127.0.0.1", 6379);
+    c = redisConnectWithTimeout("127.0.0.1", 6379, s_connect_timeout);
 		if ( !c ) {
 			fprintf(stderr, "Failed to allocate redis context");
 			return NULL;
@@ -30,6 +33,8 @@ static redisContext* __get_redis_context()
 			c = NULL;
 			return NULL;
 		}
+    // set command timeout to 50ms
+    redisSetTimeout(c, s_cmd_timeout);
 	}
 	return c;
 }
