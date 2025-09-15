@@ -1,0 +1,55 @@
+cmake_minimum_required(VERSION 3.4)
+project(dnsmasq)
+
+set(CMAKE_CXX_STANDARD 11)
+execute_process(COMMAND "bld/get-version" "./" OUTPUT_VARIABLE VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
+add_definitions( -DVERSION="${VERSION}" )
+
+add_executable(dnsmasq
+        src/arp.c
+        src/auth.c
+        src/blockdata.c
+        src/bpf.c
+        src/cache.c
+        src/config.h
+        src/conntrack.c
+        src/crypto.c
+        src/crypto.h
+        src/dbus.c
+        src/dhcp-common.c
+        src/dhcp-protocol.h
+        src/dhcp.c
+        src/dhcp6-protocol.h
+        src/dhcp6.c
+        src/dns-protocol.h
+        src/dnsmasq.c
+        src/dnsmasq.h
+        src/dnssec.c
+        src/domain.c
+        src/edns0.c
+        src/forward.c
+        src/helper.c
+        src/inotify.c
+        src/ip6addr.h
+        src/ipset.c
+        src/lease.c
+        src/log.c
+        src/loop.c
+        src/netlink.c
+        src/network.c
+        src/option.c
+        src/outpacket.c
+        src/poll.c
+        src/radv-protocol.h
+        src/radv.c
+        src/rfc1035.c
+        src/rfc2131.c
+        src/rfc3315.c
+        src/rrfilter.c
+        src/slaac.c
+        src/tables.c
+        #src/test.cpp
+        src/tftp.c
+        src/util.c)
+
+target_link_libraries(dnsmasq crypto)
